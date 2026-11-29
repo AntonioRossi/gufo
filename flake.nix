@@ -19,7 +19,7 @@
     # The repository is private, so use the SSH Git URL rather than the
     # GitHub archive URL.
     deepseek-v41-extension = {
-      url = "git+ssh://git@github.com/AntonioRossi/gufo-extension-deepseek-v4.1?rev=dfb9485649599c902a00eda990f64e9e2e9bb6cf";
+      url = "git+ssh://git@github.com/AntonioRossi/gufo-extension-deepseek-v4.1?rev=c1a22b35994e667bdd46b165e1227a4267a07511";
       flake = false;
     };
   };
