@@ -1065,6 +1065,8 @@ endfunction()
   if(TARGET gufo_deepseek_v41_flash)
     target_link_libraries(openai_chat_test PRIVATE gufo_deepseek_v41_flash)
     target_compile_definitions(openai_chat_test PRIVATE GUFO_TEST_DEEPSEEK41_TOOLS)
+    target_include_directories(openai_chat_test PRIVATE
+      "$<TARGET_PROPERTY:gufo_deepseek_v41_flash,GUFO_DEEPSEEK_V41_SOURCE_ROOT>")
   endif()
   add_test(NAME openai_chat_test COMMAND openai_chat_test)
   set_tests_properties(openai_chat_test PROPERTIES
