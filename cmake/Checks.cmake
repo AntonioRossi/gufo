@@ -34,8 +34,7 @@ set(gufo_pr_targets
   bench_cli_test prompt_cli_test text_cli_dispatch_test eval_http_client_test
   extension_diagnostics_test
   # BEGIN GENERATED MODEL PR TARGETS
-  deepseek_v4_flash_continuation_identity_test ds41_chat_template_test ds41_continuation_layout_test
-  ds41_probe_status_test ds41_tool_calls_test ds4_chat_template_test ds4_cli_test
+  deepseek_v4_flash_continuation_identity_test ds4_chat_template_test ds4_cli_test
   ds4_sampling_test embedding_gemma2_batch_scheduler_test embedding_gemma2_config_test
   embedding_gemma2_embeddings_api_test embedding_gemma2_image_processor_test
   embedding_gemma2_video_processor_test inkling2_policy_test inkling2_probe_test
@@ -60,13 +59,11 @@ if(NOT WIN32)
 endif()
 # BEGIN GENERATED MODEL CTEST OVERRIDES
 list(REMOVE_ITEM gufo_pr_tests
-  ds41_chat_template_test ds41_continuation_layout_test ds41_probe_status_test
-  ds41_tool_calls_test ds4_chat_template_test ds4_cli_test ds4_sampling_test
-  inkling2_policy_test inkling2_probe_test inkling2_text_test qwen38_flash_next_config_test
-  qwen38_flash_next_continuation_layout_test qwen38_flash_next_mtp_sampling_test
-  qwen38_flash_next_probe_test qwen38_flash_next_rope_scaling_test qwen38_flash_next_runner_options_test)
+  ds4_chat_template_test ds4_cli_test ds4_sampling_test inkling2_policy_test
+  inkling2_probe_test inkling2_text_test qwen38_flash_next_config_test qwen38_flash_next_continuation_layout_test
+  qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test qwen38_flash_next_rope_scaling_test
+  qwen38_flash_next_runner_options_test)
 list(APPEND gufo_pr_tests
-  "ds41\.template" "ds41\.continuation_layout" "ds41\.probe_status" "ds41\.tool_calls"
   "ds4\.template" "ds4\.cli" "ds4\.sampling" "inkling2\.policy" "inkling2\.probe"
   "inkling2\.text" "qwen38_flash_next\.config" "qwen38_flash_next\.continuation_layout"
   "qwen38_flash_next\.mtp_sampling" "qwen38_flash_next\.probe" "qwen38_flash_next\.rope_scaling"

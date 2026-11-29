@@ -183,9 +183,6 @@ public:
   /* Free memory below which the cache stops growing
    * (Policy::live_floor_bytes). */
   uint64_t FloorBytes() const;
-  /* The current cache limit: the grant less the prefetch stage, capped by
-   * Policy::cache_limit_bytes. Release lowers it until Restore. */
-  uint64_t LimitBytes() const;
 
   /* Routes are device [n_tokens][top_k]; -1 marks a dropped row. On success
    * tables[0..pieces) hold the layer's device tables, valid until the next

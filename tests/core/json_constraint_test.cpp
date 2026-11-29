@@ -1328,46 +1328,20 @@ void TestAutomaticTools() {
   const auto schema = parse(R"({"type":"object","properties":{
     "text":{"type":"string"},"optional":{"type":"integer"}},
     "required":["text"],"additionalProperties":false})");
-  const JsonConstraint::ToolSyntax deepseek41{
-      .open = "<｜DSML｜ calls>",
-      .name_prefix = "\n<｜DSML｜ invoke name=\"",
-      .name_suffix = "\">\n",
-      .close = "</｜DSML｜ invoke>",
-      .block_close = "\n</｜DSML｜ calls>",
-      .tagged =
-          JsonConstraint::TaggedArguments{
-              .parameter_open = "<｜DSML｜ parameter name=\"",
-              .raw_value_open = "\" string=\"true\">",
-              .typed_value_open = "\" string=\"false\">",
-              .value_close = "</｜DSML｜ parameter>",
-              .parameter_separator = "\n",
-          },
-      .reasoning_header = true,
-  };
-  const JsonConstraint::ToolSyntax syntaxes[] = {
-      JsonConstraint::Syntax(Format::kQwen),
-      JsonConstraint::Syntax(Format::kDeepSeek), deepseek41};
-  for (const int format : {0, 1, 2}) {
-    const std::string opener = format == 0   ? "<tool_call>"
-                               : format == 1 ? "<｜DSML｜tool_calls>"
-                                             : "<｜DSML｜ calls>";
+  for (const auto format : {Format::kQwen, Format::kDeepSeek}) {
+    const std::string opener =
+        format == Format::kQwen ? "<tool_call>" : "<｜DSML｜tool_calls>";
     const std::string call =
-        format == 0 ? "\n<function=f>\n<parameter=text>\nalpha\n</parameter>\n"
-                      "</function>\n</tool_call>"
-        : format == 1
-            ? "\n<｜DSML｜invoke name=\"f\">\n"
+        format == Format::kQwen
+            ? "\n<function=f>\n<parameter=text>\nalpha\n</parameter>\n"
+              "</function>\n</tool_call>"
+            : "\n<｜DSML｜invoke name=\"f\">\n"
               "<｜DSML｜parameter name=\"text\" string=\"true\">alpha"
               "</｜DSML｜parameter>\n</｜DSML｜invoke>\n"
-              "</｜DSML｜tool_calls>"
-            : "\n<｜DSML｜ invoke name=\"f\">\n"
-              "<｜DSML｜ parameter name=\"text\" string=\"true\">alpha"
-              "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
-              "</｜DSML｜ calls>";
+              "</｜DSML｜tool_calls>";
     const auto automatic = JsonConstraint::WithTools(
-        nullptr,
-        {{"f",
-          JsonConstraint::ToolParameters(schema, false, syntaxes[format])}},
-        false, true, syntaxes[format]);
+        nullptr, {{"f", JsonConstraint::ToolParameters(schema, false, format)}},
+        false, true, format);
     for (const bool thinking : {false, true}) {
       const auto grammar =
           thinking ? JsonConstraint::WithReasoning(automatic) : automatic;
@@ -1430,7 +1404,7 @@ void TestAutomaticTools() {
         // Parallel Qwen calls may follow each other; DeepSeek's share a block.
         assert(sampler.NeedsConstraintMask());
         assert(!sampler.CanSelectArgmax('a', /*penalties_applied=*/true));
-        if (format == 1)
+        if (format == Format::kDeepSeek)
           assert(!sampler.CanSelectArgmax(258, /*penalties_applied=*/true));
         std::vector<float> after_call(259, -INFINITY);
         after_call['a'] = 1;

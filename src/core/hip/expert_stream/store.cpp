@@ -2552,10 +2552,6 @@ uint64_t Store::FloorBytes() const {
   return impl_->live_floor();
 }
 
-uint64_t Store::LimitBytes() const {
-  return impl_->cache_limit;
-}
-
 bool Store::PrefetchIdle() const {
   return impl_->readers->Idle();
 }
