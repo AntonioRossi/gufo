@@ -23,16 +23,16 @@
     "deepseek-v41-extension": {
       "flake": false,
       "locked": {
-        "lastModified": 1795973099,
-        "narHash": "sha256-kHanOpgNS0Mp8GxUy8JH4bxipiznSPWnUz19B1t3jsA=",
+        "lastModified": 1796305446,
+        "narHash": "sha256-II5hqmdd2Fi7OeKorRvkMiguzDpG0AkJLlhMdnONZbc=",
         "ref": "refs/heads/main",
-        "rev": "c1a22b35994e667bdd46b165e1227a4267a07511",
-        "revCount": 9,
+        "rev": "b34f0a3f836d7a166f467cbd98662987ad80fd25",
+        "revCount": 11,
         "type": "git",
         "url": "ssh://git@github.com/AntonioRossi/gufo-extension-deepseek-v4.1"
       },
       "original": {
-        "rev": "c1a22b35994e667bdd46b165e1227a4267a07511",
+        "rev": "b34f0a3f836d7a166f467cbd98662987ad80fd25",
         "type": "git",
         "url": "ssh://git@github.com/AntonioRossi/gufo-extension-deepseek-v4.1"
       }
