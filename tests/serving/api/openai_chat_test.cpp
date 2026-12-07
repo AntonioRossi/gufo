@@ -28,7 +28,7 @@ namespace gufo::models::deepseek_v4_flash {
 void RegisterToolDialect();
 }
 
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::models::gufo_mine_ds41 {
 void RegisterToolDialect();
 }
 
@@ -1720,7 +1720,7 @@ void TestDeepSeek41ToolHistory() {
                   R"({"type":"function","function":{"name":"read"}})")
             : Value(choice);
     FakeBackend backend;
-    backend.tool_dialect = "deepseek41";
+    backend.tool_dialect = "gufo-mine-deepseek41";
     backend.pieces = {call};
     const auto response =
         gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
@@ -1961,7 +1961,7 @@ void TestModelSamplingDefaults() {
          "Explicit public-API configuration preserves its output constraint");
 #ifdef GUFO_TEST_DEEPSEEK41_TOOLS
   backend.defaults.provider =
-      gufo::models::deepseek_v41_flash::DeepSeekSamplingDefaults();
+      gufo::models::gufo_mine_ds41::DeepSeekSamplingDefaults();
   backend.defaults.supplied = {};
   for (const bool thinking : {false, true}) {
     backend.reasoning_defaults_value.enabled = thinking;
@@ -3991,7 +3991,7 @@ void TestNativeToolImplicitReasoningEnd() {
            "qwen",
            "deepseek",
 #ifdef GUFO_TEST_DEEPSEEK41_TOOLS
-           "deepseek41",
+           "gufo-mine-deepseek41",
 #endif
        }) {
     const bool qwen = dialect == "qwen";
@@ -8058,7 +8058,7 @@ void TestProviderToolDialect() {
 int main() {
   gufo::models::deepseek_v4_flash::RegisterToolDialect();
 #ifdef GUFO_TEST_DEEPSEEK41_TOOLS
-  gufo::models::deepseek_v41_flash::RegisterToolDialect();
+  gufo::models::gufo_mine_ds41::RegisterToolDialect();
   TestDeepSeek41ToolHistory();
 #endif
   RegisterLedgerToolDialect();
