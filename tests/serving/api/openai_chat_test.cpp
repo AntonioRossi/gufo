@@ -18,15 +18,12 @@
 
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/formats/json/cpp/json.hpp"
-#include "src/models/deepseek_v4_flash/chat_template.hpp"
+#include "src/models/deepseek41flash/chat_template.hpp"
+#include "src/models/deepseek41flash/text_contract.hpp"
 #include "src/runtime/constraint/json_constraint.hpp"
 #ifdef GUFO_TEST_DEEPSEEK41_TOOLS
 #include "src/models/deepseek_v41_flash/options.hpp"
 #endif
-
-namespace gufo::models::deepseek_v4_flash {
-void RegisterToolDialect();
-}
 
 namespace gufo::models::gufo_mine_ds41 {
 void RegisterToolDialect();
@@ -37,6 +34,39 @@ using gufo::tokenization::kImEnd;
 namespace {
 
 using namespace std::chrono_literals;
+
+/// The tool dialects these tests select: the built-in JSON and Qwen formats
+/// and DeepSeek V4.1's registered dialect, which main() registers.
+enum class Dialect { kJson, kQwen, kDeepSeek };
+
+const gufo::sampling::JsonConstraint::ToolSyntax& DeepSeekSyntax() {
+  return gufo::models::deepseek_v41_flash::ToolGrammarSyntax();
+}
+
+std::shared_ptr<const gufo::sampling::JsonConstraint> WithTools(
+    std::shared_ptr<const gufo::sampling::JsonConstraint> answer,
+    std::vector<gufo::sampling::JsonConstraint::Tool> tools, bool required,
+    bool parallel, Dialect dialect) {
+  using JsonConstraint = gufo::sampling::JsonConstraint;
+  if (dialect == Dialect::kDeepSeek)
+    return JsonConstraint::WithTools(std::move(answer), std::move(tools),
+                                     required, parallel, DeepSeekSyntax());
+  return JsonConstraint::WithTools(
+      std::move(answer), std::move(tools), required, parallel,
+      dialect == Dialect::kQwen ? JsonConstraint::ToolFormat::kQwen
+                                : JsonConstraint::ToolFormat::kJson);
+}
+
+std::shared_ptr<const gufo::sampling::JsonConstraint> ToolParameters(
+    const gufo::json::Value& schema, bool strict, Dialect dialect) {
+  using JsonConstraint = gufo::sampling::JsonConstraint;
+  if (dialect == Dialect::kDeepSeek)
+    return JsonConstraint::ToolParameters(schema, strict, DeepSeekSyntax());
+  return JsonConstraint::ToolParameters(
+      schema, strict,
+      dialect == Dialect::kQwen ? JsonConstraint::ToolFormat::kQwen
+                                : JsonConstraint::ToolFormat::kJson);
+}
 
 void Expect(bool condition, std::string_view message) {
   if (!condition) {
@@ -257,6 +287,16 @@ public:
   std::optional<gufo::sampling::JsonConstraint::ToolFormat> tool_format;
   // Selects the parsers by identity instead of tool_format.
   std::optional<std::string> tool_dialect;
+  void Use(Dialect dialect) {
+    using Format = gufo::sampling::JsonConstraint::ToolFormat;
+    tool_format.reset();
+    tool_dialect.reset();
+    if (dialect == Dialect::kDeepSeek)
+      tool_dialect =
+          std::string(gufo::models::deepseek_v41_flash::kToolDialectId);
+    else
+      tool_format = dialect == Dialect::kQwen ? Format::kQwen : Format::kJson;
+  }
   gufo::ext::ReasoningMarkup reasoning{"<think>", "</think>"};
   std::string cache_miss_reason;
   FinishReason finish_reason{FinishReason::kStop};
@@ -1532,8 +1572,8 @@ void TestToolChoiceEnforcement() {
   for (bool stream : {false, true}) {
     for (const auto* text :
          {"<tool_call><function=f></function></tool_call>",
-          "<｜DSML｜tool_calls｜><｜DSML｜invoke "
-          "name=\"f\"></｜DSML｜invoke></｜DSML｜tool_calls｜>"}) {
+          "<｜DSML｜ calls><｜DSML｜ invoke "
+          "name=\"f\"></｜DSML｜ invoke></｜DSML｜ calls>"}) {
       for (const auto* choice : {"auto", "none", "required"}) {
         for (const auto* declared : {"", "f", "other"}) {
           auto body = gufo::json::parse(
@@ -1548,6 +1588,8 @@ void TestToolChoiceEnforcement() {
             body["tools"].push_back(std::move(tool));
           }
           FakeBackend backend;
+          if (std::string_view(text).starts_with("<｜DSML｜"))
+            backend.Use(Dialect::kDeepSeek);
           backend.pieces = {text};
           const auto response =
               gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
@@ -1586,7 +1628,7 @@ void TestToolChoiceEnforcement() {
 }
 
 void TestStructuredRequiredHoldsCallSeparator() {
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = Dialect;
   struct Case {
     Format format;
     std::vector<std::string> pieces;
@@ -1616,7 +1658,7 @@ void TestStructuredRequiredHoldsCallSeparator() {
       body["tool_choice"] = item.choice;
       body["stream"] = stream;
       FakeBackend backend;
-      backend.tool_format = item.format;
+      backend.Use(item.format);
       backend.finish_reason = FakeBackend::FinishReason::kLength;
       backend.pieces = item.pieces;
       const auto response =
@@ -1659,13 +1701,14 @@ void TestStructuredRequiredHoldsCallSeparator() {
 
 void TestDeepSeekToolCallsAreStructured() {
   FakeBackend backend;
+  backend.Use(Dialect::kDeepSeek);
   backend.pieces = {
-      "<｜DSML｜tool_calls｜>\n"
-      "<｜DS｜invoke name=\"read\">\n"
-      "<｜DS｜parameter name=\"path\" string=\"true\">"
-      "/etc/hostname</｜DS｜parameter>\n"
-      "</｜DS｜invoke>\n"
-      "</｜DSML｜tool_calls｜>",
+      "<｜DSML｜ calls>\n"
+      "<｜DS｜ invoke name=\"read\">\n"
+      "<｜DS｜ parameter name=\"path\" string=\"true\">"
+      "/etc/hostname</｜DS｜ parameter>\n"
+      "</｜DS｜ invoke>\n"
+      "</｜DSML｜ calls>",
   };
 
   const auto response = gufo::server::HandleOpenAiChat(Request(R"({
@@ -1769,17 +1812,18 @@ void TestDeepSeek41ToolHistory() {
 
 void TestDeepSeekRepeatedToolParameters() {
   const auto call = [](std::string_view repeat) {
-    return "<｜DSML｜tool_calls｜><｜DSML｜invoke name=\"read\">"
-           "<｜DSML｜parameter name=\"path\" string=\"true\">/a"
-           "</｜DSML｜parameter><｜DSML｜parameter name=\"path\" "
+    return "<｜DSML｜ calls><｜DSML｜ invoke name=\"read\">"
+           "<｜DSML｜ parameter name=\"path\" string=\"true\">/a"
+           "</｜DSML｜ parameter><｜DSML｜ parameter name=\"path\" "
            "string=\"true\">" +
            std::string(repeat) +
-           "</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls｜>";
+           "</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
   };
   for (const auto& [repeat, accepted] :
        {std::pair{"/a", true}, std::pair{"\n/a\n", false},
         std::pair{"/b", false}}) {
     FakeBackend backend;
+    backend.Use(Dialect::kDeepSeek);
     backend.pieces = {call(repeat)};
     const auto response = gufo::server::HandleOpenAiChat(
         Request(
@@ -1803,12 +1847,12 @@ void TestDeepSeekRepeatedToolParameters() {
 void TestDeepSeekSchemaCheckedArguments() {
   const auto call = [](std::string_view name, std::string_view string_attr,
                        std::string_view value) {
-    return "<｜DSML｜tool_calls><｜DSML｜invoke name=\"run\">"
-           "<｜DSML｜parameter name=\"" +
+    return "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">"
+           "<｜DSML｜ parameter name=\"" +
            std::string(name) + "\" string=\"" + std::string(string_attr) +
            "\">" + std::string(value) +
-           "</｜DSML｜parameter>"
-           "</｜DSML｜invoke></｜DSML｜tool_calls>";
+           "</｜DSML｜ parameter>"
+           "</｜DSML｜ invoke></｜DSML｜ calls>";
   };
   struct Case {
     std::string text;
@@ -1829,6 +1873,7 @@ void TestDeepSeekSchemaCheckedArguments() {
         Case{call("unknown", "false", "[1]"), true, R"({"unknown":[1]})"},
         Case{call("unknown", "true", "oops"), true, R"({"unknown":"oops"})"}}) {
     FakeBackend backend;
+    backend.Use(Dialect::kDeepSeek);
     backend.pieces = {item.text};
     const auto response = gufo::server::HandleOpenAiChat(
         Request(
@@ -1943,12 +1988,12 @@ void TestModelSamplingDefaults() {
              config.top_k == 40,
          "Explicit request zero overrides server and model presets");
   backend.defaults.provider =
-      gufo::sampling::PresetDefaults(TextModelPreset::kDeepSeekV4Flash);
+      gufo::models::deepseek_v41_flash::SamplingDefaults();
   backend.defaults.supplied = {};
   for (const bool thinking : {false, true}) {
     backend.reasoning_defaults_value.enabled = thinking;
     config = send("");
-    Expect(config.temperature == 1.0F && config.top_p == 0.95F &&
+    Expect(config.temperature == 1.0F && config.top_p == 1.0F &&
                config.top_k == 0 && config.min_p == 0.0F &&
                config.presence_penalty == 0.0F &&
                config.frequency_penalty == 0.0F &&
@@ -2113,7 +2158,7 @@ void TestFlatToolFieldsReachTemplate() {
     const auto* nested = definition.find("function");
     Expect(nested && nested->dump() == function.dump() &&
                !definition.contains("strict") && !definition.contains("vendor"),
-           "All flat function fields survive DS4's nested function extraction");
+           "All flat function fields survive nested function extraction");
     gufo::tokenization::ChatTemplateOptions options;
     options.enable_thinking = false;
     const auto flat_prompt = gufo::tokenization::QwenChatTemplate::Render(
@@ -2153,18 +2198,18 @@ void TestToolCallRenderParseRoundTrip() {
       const auto& value = values[index];
       std::string text;
       if (deepseek) {
-        gufo::models::deepseek_v4_flash::ChatMessage call;
+        gufo::models::deepseek_v41_flash::ChatMessage call;
         call.role = "assistant";
         call.tool_calls.push_back(
             {.name = "record",
              .arguments = {{.name = "text", .value = value},
                            {.name = "other", .value = "x"}},
              .id = "call_0"});
-        const auto rendered = gufo::models::deepseek_v4_flash::RenderChat(
-            std::vector<gufo::models::deepseek_v4_flash::ChatMessage>{
+        const auto rendered = gufo::models::deepseek_v41_flash::RenderChat(
+            std::vector<gufo::models::deepseek_v41_flash::ChatMessage>{
                 {.role = "user", .content = "go"}, call});
-        const auto begin = rendered.find("<｜DSML｜tool_calls>");
-        const auto end_tag = std::string_view("</｜DSML｜tool_calls>");
+        const auto begin = rendered.find("<｜DSML｜ calls>");
+        const auto end_tag = std::string_view("</｜DSML｜ calls>");
         const auto end = rendered.find(end_tag);
         Expect(begin != std::string::npos && end != std::string::npos,
                "DeepSeek renders a historical call");
@@ -2193,6 +2238,8 @@ void TestToolCallRenderParseRoundTrip() {
       }
 
       FakeBackend backend;
+      if (deepseek)
+        backend.Use(Dialect::kDeepSeek);
       backend.pieces = {text};
       const auto response = gufo::server::HandleOpenAiChat(Request(R"({
         "model":"test-model",
@@ -3929,19 +3976,29 @@ void TestStopInsideToolArguments() {
   using Finish = gufo::server::TextGenerationBackend::FinishReason;
   for (const bool stream : {false, true}) {
     for (const bool thinking : {false, true}) {
-      for (const auto* partial :
-           {"<tool_call><function=f><parameter=text>partial-",
-            "<｜DSML｜tool_calls｜><｜DSML｜invoke name=\"f\">"
-            "<｜DSML｜parameter name=\"text\" string=\"true\">partial-"}) {
+      for (const bool deepseek : {false, true}) {
+        // A native dialect streams partial arguments as they arrive
+        // (TestIncrementalToolArguments); this covers what a stop withholds
+        // from buffered native and from JSON-fallback output.
+        if (deepseek && stream)
+          continue;
         for (const bool earlier_call : {false, true}) {
           FakeBackend backend;
+          backend.Use(deepseek ? Dialect::kDeepSeek : Dialect::kJson);
           backend.finish_reason = Finish::kStopSequence;
           backend.stop_sequence = "STOP";
+          // DeepSeek calls share one block: an earlier call is a complete
+          // invocation before the unfinished one.
+          const std::string earlier =
+              deepseek ? "<｜DSML｜ invoke name=\"f\"></｜DSML｜ invoke>"
+                       : "<tool_call><function=f></function></tool_call>";
           const std::string raw =
-              std::string(earlier_call
-                              ? "<tool_call><function=f></function></tool_call>"
-                              : "") +
-              partial;
+              deepseek ? "<｜DSML｜ calls>" + (earlier_call ? earlier : "") +
+                             "<｜DSML｜ invoke name=\"f\">"
+                             "<｜DSML｜ parameter name=\"text\" "
+                             "string=\"true\">partial-"
+                       : (earlier_call ? earlier : "") +
+                             "<tool_call><function=f><parameter=text>partial-";
           backend.pieces = {"safe"};
           // Constrained reasoning must close before a tool can start.
           if (thinking)
@@ -3986,25 +4043,23 @@ void TestStopInsideToolArguments() {
 }
 
 void TestNativeToolImplicitReasoningEnd() {
+  using Format = Dialect;
   using Finish = gufo::server::TextGenerationBackend::FinishReason;
-  for (const std::string dialect : {
-           "qwen",
-           "deepseek",
+  // The community extension registers its own DeepSeek dialect, which shares
+  // this markup but not the official dialect ID.
+  std::vector<std::pair<Format, std::string>> formats{{Format::kQwen, {}},
+                                                      {Format::kDeepSeek, {}}};
 #ifdef GUFO_TEST_DEEPSEEK41_TOOLS
-           "gufo-mine-deepseek41",
+  formats.emplace_back(Format::kDeepSeek, "gufo-mine-deepseek41");
 #endif
-       }) {
-    const bool qwen = dialect == "qwen";
+  for (const auto& [format, dialect] : formats) {
+    const bool qwen = format == Format::kQwen;
     const std::string call =
         qwen ? "<tool_call>\n<function=read>\n<parameter=path>\nfile.txt\n"
                "</parameter>\n</function>\n</tool_call>"
-        : dialect == "deepseek"
-            ? "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"read\">\n"
-              "<｜DSML｜parameter name=\"path\" string=\"true\">file.txt"
-              "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>"
-            : "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n"
-              "<｜DSML｜ parameter name=\"path\" string=\"true\">file.txt"
-              "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+             : "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n"
+               "<｜DSML｜ parameter name=\"path\" string=\"true\">file.txt"
+               "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
     for (const bool responses : {false, true})
       for (const bool stream : {false, true})
         for (const bool quoted : {false, true})
@@ -4029,7 +4084,9 @@ void TestNativeToolImplicitReasoningEnd() {
                 "required":["path"],"additionalProperties":false}}}]})");
             body["stream"] = stream;
             FakeBackend backend;
-            backend.tool_dialect = dialect;
+            backend.Use(format);
+            if (!dialect.empty())
+              backend.tool_dialect = dialect;
             backend.finish_reason =
                 interrupted ? Finish::kLength : Finish::kStop;
             for (const char byte : text)
@@ -4140,7 +4197,7 @@ void TestToolMarkersInsideConstrainedReasoning() {
       "`    \"\"\"The one BPA resource; find_resources maps logical id to a "
       "Mapping.\"\"\"}}]}}</tool_call>\n\n<tool_call>('tool', '{`\n"
       "A quoted <tool_call> is file data, not the end of reasoning.\n"
-      "Also <｜DSML｜tool_calls> is quoted data. Preserve oldText exactly.";
+      "Also <｜DSML｜ calls> is quoted data. Preserve oldText exactly.";
   auto arguments = Value::object();
   arguments["path"] = "tests/unit/shared/test_vpc_block_public_access.py";
   arguments["edits"] = Value::array();
@@ -4297,7 +4354,7 @@ void TestToolMarkersInsideConstrainedReasoning() {
 void TestToolMarkersWhenToolsDisabled() {
   using gufo::json::Value;
   const std::string thought =
-      "Quoted <tool_call> and <｜DSML｜tool_calls> are reasoning data.";
+      "Quoted <tool_call> and <｜DSML｜ calls> are reasoning data.";
   const std::string answer =
       "Literal <tool_call><function=f></function></tool_call> end.";
   for (const bool responses : {false, true})
@@ -4397,19 +4454,19 @@ void TestNativeToolTransports() {
       " <think>literal</think><tool_call></tool_call>"
       "<tool_call>{\"name\":\"f\",\"arguments\":{\"text\":\"nested\"}}</"
       "tool_call>"
-      "<｜DSML｜tool_calls><｜DSML｜invoke name=\"f\"></｜DSML｜invoke>"
-      "</｜DSML｜tool_calls>"
-      "</function></｜DSML｜invoke> \"42\" \\\nπ🦉\n \r";
+      "<｜DSML｜ calls><｜DSML｜ invoke name=\"f\"></｜DSML｜ invoke>"
+      "</｜DSML｜ calls>"
+      "</function></｜DSML｜ invoke> \"42\" \\\nπ🦉\n \r";
   auto args = Value::object();
   args["text"] = literal;
   const std::vector<std::string> calls{
       "<tool_call>\n<function=f>\n<parameter=text>\n" + literal +
           "\n</parameter>\n</function>\n</tool_call>",
-      "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n"
-      "<｜DSML｜parameter name=\"text\" string=\"true\">" +
+      "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n"
+      "<｜DSML｜ parameter name=\"text\" string=\"true\">" +
           literal +
-          "</｜DSML｜parameter>\n</｜DSML｜invoke>\n"
-          "</｜DSML｜tool_calls>",
+          "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+          "</｜DSML｜ calls>",
       "<tool_call>{\"name\":\"f\",\"arguments\":" + args.dump() +
           "}</tool_call>"};
   for (const auto& call : calls)
@@ -4429,11 +4486,12 @@ void TestNativeToolTransports() {
               body["tool_choice"] = constrained ? "required" : "auto";
               body["chat_template_kwargs"]["enable_thinking"] = thinking;
               FakeBackend backend;
-              if (constrained)
-                backend.tool_format =
-                    call.starts_with("<｜DSML｜tool_calls>")
-                        ? gufo::sampling::JsonConstraint::ToolFormat::kDeepSeek
-                        : gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+              // The JSON fallback parses only Qwen calls: DeepSeek calls need
+              // their registered dialect.
+              if (call.starts_with("<｜DSML｜ calls>"))
+                backend.Use(Dialect::kDeepSeek);
+              else if (constrained)
+                backend.Use(Dialect::kQwen);
               const auto raw =
                   (thinking ? "Reasoning.</think>" : "") + call + " \n";
               for (char byte : raw)
@@ -4513,6 +4571,8 @@ void TestNativeToolTransports() {
     for (const auto finish : {Finish::kLength, Finish::kStopSequence})
       for (std::size_t length = 0; length < call.size(); ++length) {
         FakeBackend backend;
+        if (call.starts_with("<｜DSML｜ calls>"))
+          backend.Use(Dialect::kDeepSeek);
         backend.pieces = {call.substr(0, length)};
         backend.finish_reason = finish;
         auto body = gufo::json::parse(R"({
@@ -4665,27 +4725,26 @@ void TestJsonToolStringOwnership() {
 void TestNativeToolDialectSelection() {
   using gufo::json::Value;
   using gufo::sampling::JsonConstraint;
-  using Format = JsonConstraint::ToolFormat;
+  using Format = Dialect;
   const auto native_call = [](Format format, std::string_view path) {
     if (format == Format::kDeepSeek)
-      return "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"read\">\n"
-             "<｜DSML｜parameter name=\"path\" string=\"true\">" +
+      return "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n"
+             "<｜DSML｜ parameter name=\"path\" string=\"true\">" +
              std::string(path) +
-             "</｜DSML｜parameter>\n</｜DSML｜invoke>\n"
-             "</｜DSML｜tool_calls>";
+             "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+             "</｜DSML｜ calls>";
     return "<tool_call>\n<function=read>\n<parameter=path>\n" +
            std::string(path) + "\n</parameter>\n</function>\n</tool_call>";
   };
-  // The JSON fallback leaves text before <tool_call> unconstrained. A native
-  // DeepSeek call written there remains a call, as before this change.
+  // The JSON fallback leaves text before <tool_call> unconstrained, and
+  // parses only Qwen calls there: a DeepSeek call is visible text.
   {
     auto schema = gufo::json::parse(R"({"type":"object",
     "properties":{"path":{"type":"string","pattern":"^[a-z.]+$"}},
     "required":["path"],"additionalProperties":false})");
     // A native runner keeps DSML for this schema; the JSON-envelope runner
     // below is the remaining fallback syntax.
-    Expect(JsonConstraint::ToolParameters(schema, false, Format::kDeepSeek) !=
-               nullptr,
+    Expect(ToolParameters(schema, false, Format::kDeepSeek) != nullptr,
            "patterned string keeps native tool framing");
     auto body = gufo::json::parse(R"({
     "model":"test-model","reasoning_effort":"none",
@@ -4699,7 +4758,7 @@ void TestNativeToolDialectSelection() {
     for (const bool stream : {false, true}) {
       body["stream"] = stream;
       FakeBackend backend;
-      backend.tool_format = Format::kJson;
+      backend.Use(Format::kJson);
       backend.pieces = {native_call(Format::kDeepSeek, "fixture.xml")};
       const auto response =
           gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
@@ -4726,21 +4785,20 @@ void TestNativeToolDialectSelection() {
       } else {
         collect(gufo::json::parse(response.body));
       }
-      Expect(arguments == std::vector<std::string>{R"({"path":"fixture.xml"})"},
-             "a native call written under the JSON fallback is returned");
-      Expect(content.find("DSML") == std::string::npos,
-             "the recognized native call is not visible content");
+      Expect(arguments.empty(),
+             "a DeepSeek call under the JSON fallback is not a call");
+      Expect(content == native_call(Format::kDeepSeek, "fixture.xml"),
+             "a DeepSeek call under the JSON fallback stays visible content");
     }
   }
   for (const auto format : {Format::kQwen, Format::kDeepSeek}) {
     const auto schema = gufo::json::parse(R"({"type":"object",
     "properties":{"path":{"type":"string"}},
     "required":["path"],"additionalProperties":false})");
-    const auto parameters =
-        JsonConstraint::ToolParameters(schema, false, format);
+    const auto parameters = ToolParameters(schema, false, format);
     Expect(parameters != nullptr, "file tool has a supported wire format");
-    const auto grammar = JsonConstraint::WithTools(
-        nullptr, {{"read", parameters}}, false, true, format);
+    const auto grammar =
+        WithTools(nullptr, {{"read", parameters}}, false, true, format);
     const std::string call = native_call(format, "fixture.xml");
     const auto foreign =
         format == Format::kDeepSeek ? Format::kQwen : Format::kDeepSeek;
@@ -4749,8 +4807,7 @@ void TestNativeToolDialectSelection() {
     for (const std::string& prefix :
          {std::string{"The XML root is `<tool_calls></tool_calls>`.\n"},
           std::string{"The foreign wrapper is `"} +
-              (foreign == Format::kQwen ? "<tool_call>"
-                                        : "<｜DSML｜tool_calls>") +
+              (foreign == Format::kQwen ? "<tool_call>" : "<｜DSML｜ calls>") +
               "`.\n",
           "Example syntax:\n" + native_call(foreign, "example.xml") +
               "\nNow inspect the fixture.\n"}) {
@@ -4774,7 +4831,7 @@ void TestNativeToolDialectSelection() {
           body["tools"].push_back(std::move(tool));
           body["stream"] = stream;
           FakeBackend backend;
-          backend.tool_format = format;
+          backend.Use(format);
           for (const char byte : raw)
             backend.pieces.emplace_back(1, byte);
           gufo::server::HttpResponse response;
@@ -4793,6 +4850,7 @@ void TestNativeToolDialectSelection() {
           // A later backend configuration must not change an admitted stream's
           // format. The fake snapshots this metadata on its GenerationRequest.
           backend.tool_format.reset();
+          backend.tool_dialect.reset();
           std::string content;
           std::vector<std::string> arguments;
           const auto collect = [&](const Value& event) {
@@ -4856,7 +4914,7 @@ void TestNativeToolDialectSelection() {
         "properties":{"path":{"type":"string"}},"required":["path"]}}}]})");
       body["stream"] = stream;
       FakeBackend backend;
-      backend.tool_format = Format::kDeepSeek;
+      backend.Use(Format::kDeepSeek);
       for (const char byte :
            prose + "\n\n" + native_call(Format::kDeepSeek, "fixture.xml"))
         backend.pieces.emplace_back(1, byte);
@@ -4892,24 +4950,24 @@ void TestNativeToolDialectSelection() {
 void TestNativeToolTextOutsideEnvelopes() {
   using gufo::json::Value;
   using gufo::sampling::JsonConstraint;
-  using Format = JsonConstraint::ToolFormat;
+  using Format = Dialect;
   using Finish = gufo::server::TextGenerationBackend::FinishReason;
   const auto schema = gufo::json::parse(R"({"type":"object",
     "properties":{"path":{"type":"string"}},
     "required":["path"],"additionalProperties":false})");
   const auto invoke = [](std::string_view path) {
-    return "\n<｜DSML｜invoke name=\"read\">\n"
-           "<｜DSML｜parameter name=\"path\" string=\"true\">" +
-           std::string(path) + "</｜DSML｜parameter>\n</｜DSML｜invoke>";
+    return "\n<｜DSML｜ invoke name=\"read\">\n"
+           "<｜DSML｜ parameter name=\"path\" string=\"true\">" +
+           std::string(path) + "</｜DSML｜ parameter>\n</｜DSML｜ invoke>";
   };
   const auto envelope = [](const std::string& calls) {
-    return "<｜DSML｜tool_calls>" + calls + "\n</｜DSML｜tool_calls>";
+    return "<｜DSML｜ calls>" + calls + "\n</｜DSML｜ calls>";
   };
   const std::string suffix = "\nNo edits are requested.";
   const auto first = envelope(invoke("fixture.txt"));
   const auto legacy =
       "<tool_calls>" + invoke("example.txt") + "\n</tool_calls>";
-  const std::string literal = "Keep </｜DSML｜tool_calls> as argument data.";
+  const std::string literal = "Keep </｜DSML｜ calls> as argument data.";
   struct Fixture {
     Format format;
     std::string raw;
@@ -4956,41 +5014,32 @@ void TestNativeToolTextOutsideEnvelopes() {
       // Interrupted output may keep a complete invocation even before its
       // outer list closes, but must not expose any unfinished markup.
       {Format::kDeepSeek,
-       first + "\nBetween.\n<｜DSML｜tool_calls>" + invoke("second.txt"),
+       first + "\nBetween.\n<｜DSML｜ calls>" + invoke("second.txt"),
        "\nBetween.\n",
        {"fixture.txt", "second.txt"},
        false},
       {Format::kDeepSeek,
-       first + "\nBetween.\n<｜DSML｜tool_calls>\n"
-               "<｜DSML｜invoke name=\"read\">\n"
-               "<｜DSML｜parameter name=\"path\" string=\"true\">partial",
+       first + "\nBetween.\n<｜DSML｜ calls>\n"
+               "<｜DSML｜ invoke name=\"read\">\n"
+               "<｜DSML｜ parameter name=\"path\" string=\"true\">partial",
        "\nBetween.\n",
        {"fixture.txt"},
-       false},
-      // Existing compatibility spelling is accepted by extraction, rather
-      // than generated by the canonical native grammar.
-      {Format::kDeepSeek,
-       "<｜DSML｜tool_calls｜>" + invoke("fixture.txt") +
-           "\n</｜DSML｜tool_calls｜>" + suffix,
-       suffix,
-       {"fixture.txt"},
-       true,
        false},
       // A partial marker is legal ordinary text in auto mode. Required tools
       // instead hold it back when a length limit or explicit stop interrupts.
       {.format = Format::kDeepSeek,
-       .raw = first + "\nBetween.\n<｜DSML｜tool_calls",
-       .text = "\nBetween.\n<｜DSML｜tool_calls",
+       .raw = first + "\nBetween.\n<｜DSML｜ calls",
+       .text = "\nBetween.\n<｜DSML｜ calls",
        .paths = {"fixture.txt"},
        .finish = Finish::kLength},
       {.format = Format::kDeepSeek,
-       .raw = first + "\nBetween.\n<｜DSML｜tool_calls",
+       .raw = first + "\nBetween.\n<｜DSML｜ calls",
        .text = "\nBetween.\n",
        .paths = {"fixture.txt"},
        .finish = Finish::kLength,
        .required = true},
       {.format = Format::kDeepSeek,
-       .raw = first + "\nBetween.\n<｜DSML｜tool_calls",
+       .raw = first + "\nBetween.\n<｜DSML｜ calls",
        .text = "\nBetween.\n",
        .paths = {"fixture.txt"},
        .finish = Finish::kStopSequence,
@@ -5022,17 +5071,6 @@ void TestNativeToolTextOutsideEnvelopes() {
        .text = legacy + suffix,
        .paths = {"fixture.txt"},
        .admitted_format = Format::kDeepSeek},
-      // Unknown metadata and JSON fallback deliberately retain legacy native
-      // recognition. Both wrapped calls still belong to the tool output.
-      {.format = Format::kDeepSeek,
-       .raw = first + legacy + suffix,
-       .text = suffix,
-       .paths = {"fixture.txt", "example.txt"}},
-      {.format = Format::kJson,
-       .raw = first + legacy + suffix,
-       .text = suffix,
-       .paths = {"fixture.txt", "example.txt"},
-       .admitted_format = Format::kJson},
   };
   for (const auto& fixture : fixtures) {
     auto parameters_schema = schema;
@@ -5041,23 +5079,22 @@ void TestNativeToolTextOutsideEnvelopes() {
           R"([{"path":"fixture.txt"},{"path":"example.txt"}])");
       // A native runner keeps DSML for finite objects too; this fixture
       // covers runners whose only call syntax is the JSON envelope.
-      Expect(JsonConstraint::ToolParameters(parameters_schema, false,
-                                            Format::kDeepSeek) != nullptr,
+      Expect(ToolParameters(parameters_schema, false, Format::kDeepSeek) !=
+                 nullptr,
              "finite object parameters keep native tool framing");
     }
     if (fixture.canonical) {
-      const auto parameters = JsonConstraint::ToolParameters(
-          parameters_schema, false, fixture.format);
+      const auto parameters =
+          ToolParameters(parameters_schema, false, fixture.format);
       Expect(parameters != nullptr, "native tool schema is supported");
-      const auto grammar =
-          JsonConstraint::WithTools(nullptr, {{"read", parameters}},
-                                    fixture.required, true, fixture.format);
+      const auto grammar = WithTools(nullptr, {{"read", parameters}},
+                                     fixture.required, true, fixture.format);
       // As in llama.cpp, native calls end the output (Qwen may add the
       // whitespace llama.cpp's `space` admits). Text after them is reachable
       // only without that grammar, e.g. the JSON envelope runners use.
       std::string_view admitted = fixture.raw;
       if (fixture.format == Format::kDeepSeek) {
-        constexpr std::string_view kClose = "\n</｜DSML｜tool_calls>";
+        constexpr std::string_view kClose = "\n</｜DSML｜ calls>";
         admitted = admitted.substr(0, admitted.find(kClose) + kClose.size());
       } else if (fixture.format == Format::kQwen) {
         constexpr std::string_view kClose = "</tool_call>";
@@ -5102,7 +5139,18 @@ void TestNativeToolTextOutsideEnvelopes() {
           body["stream"] = stream;
           body["tool_choice"] = fixture.required ? "required" : "auto";
           FakeBackend backend;
-          backend.tool_format = fixture.admitted_format;
+          // Without admitted metadata the JSON fallback parses only Qwen
+          // calls, so DeepSeek fixtures always select their dialect.
+          if (fixture.admitted_format) {
+            backend.Use(*fixture.admitted_format);
+          } else if (fixture.format == Format::kDeepSeek) {
+            // A native dialect streams an interrupted call's arguments as
+            // they arrive (TestIncrementalToolArguments), so only buffered
+            // output can show that the unfinished call is withheld.
+            if (stream && !fixture.complete)
+              continue;
+            backend.Use(Format::kDeepSeek);
+          }
           backend.finish_reason =
               fixture.complete ? fixture.finish : Finish::kLength;
           if (fragmented)
@@ -5124,6 +5172,7 @@ void TestNativeToolTextOutsideEnvelopes() {
           }
           Expect(response.status == 200, "native tool request succeeds");
           backend.tool_format.reset();
+          backend.tool_dialect.reset();
           std::string text, deltas;
           std::vector<std::string> paths;
           std::vector<Value> chat_calls;
@@ -5510,17 +5559,17 @@ void TestNativeUnionToolTypes() {
 void TestWildcardToolTypes() {
   using gufo::json::Value;
   using Constraint = gufo::sampling::JsonConstraint;
-  using Format = Constraint::ToolFormat;
+  using Format = Dialect;
   const auto schema = gufo::json::parse(R"({"type":"object",
     "properties":{"value":{"type":"string"}},"required":["value"],
     "patternProperties":{"^x_":{"type":"integer"}}})");
   const auto arguments = gufo::json::parse(
       R"({"value":"alpha","x_n":1,"x_b":true,"x_z":null,"x_a":[1],"x_o":{"n":1},"x_s":"1"})");
   for (const auto format : {Format::kQwen, Format::kDeepSeek}) {
-    const auto parameters = Constraint::ToolParameters(schema, false, format);
+    const auto parameters = ToolParameters(schema, false, format);
     Expect(parameters != nullptr, "wildcard tools keep native framing");
-    const auto grammar = Constraint::WithTools(
-        nullptr, {{"record", parameters}}, true, false, format);
+    const auto grammar =
+        WithTools(nullptr, {{"record", parameters}}, true, false, format);
     // Qwen tags carry no type flag, so as in llama.cpp only declared
     // parameters are generated; DeepSeek's flag keeps typed wildcards.
     const auto expected = format == Format::kQwen
@@ -5545,13 +5594,13 @@ void TestWildcardToolTypes() {
              "undeclared Qwen wildcards are not generated");
       call = head + tail;
     } else {
-      call = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"record\">\n";
+      call = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"record\">\n";
       for (const auto& [name, value] : arguments.members())
-        call += "<｜DSML｜parameter name=\"" + name + "\" string=\"" +
+        call += "<｜DSML｜ parameter name=\"" + name + "\" string=\"" +
                 (value.is_string() ? "true" : "false") + "\">" +
                 (value.is_string() ? value.str() : value.dump()) +
-                "</｜DSML｜parameter>\n";
-      call += "</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+                "</｜DSML｜ parameter>\n";
+      call += "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
     }
     auto state = grammar->Start();
     for (unsigned char byte : call)
@@ -5567,6 +5616,8 @@ void TestWildcardToolTypes() {
       body["tools"] = Value::array();
       body["tools"].push_back(std::move(tool));
       FakeBackend backend;
+      if (format == Format::kDeepSeek)
+        backend.Use(format);
       backend.pieces = {call};
       gufo::server::HttpResponse response;
       if (responses) {
@@ -5780,10 +5831,10 @@ void TestResponsesLogprobs() {
       {{"only thought", ""}, {}, Initial::kReasoning},
       {{call, "\n"}, {}, Initial::kContent, true},
       {{"repeat" + call + "repeat"}, {0}, Initial::kContent, true},
-      {{"repeat", "<｜DSML｜tool_calls><｜DSML｜invoke name=\"record\">",
-        "<｜DSML｜parameter name=\"value\" "
-        "string=\"true\">repeat</｜DSML｜parameter>",
-        "</｜DSML｜invoke></｜DSML｜tool_calls>", "repeat"},
+      {{"repeat", "<｜DSML｜ calls><｜DSML｜ invoke name=\"record\">",
+        "<｜DSML｜ parameter name=\"value\" "
+        "string=\"true\">repeat</｜DSML｜ parameter>",
+        "</｜DSML｜ invoke></｜DSML｜ calls>", "repeat"},
        {0, 4},
        Initial::kContent,
        true,
@@ -5834,10 +5885,7 @@ void TestResponsesLogprobs() {
             "value":{"type":"string"}},"required":["value"]}}]})");
           Expect(!gufo::server::ParseOpenAiResponseControls(body, &chat),
                  "Responses logprobs tool fixture parses");
-          backend.tool_format =
-              fixture.deepseek
-                  ? gufo::sampling::JsonConstraint::ToolFormat::kDeepSeek
-                  : gufo::sampling::JsonConstraint::ToolFormat::kQwen;
+          backend.Use(fixture.deepseek ? Dialect::kDeepSeek : Dialect::kQwen);
         }
         if (fixture.structured) {
           Expect(!gufo::server::ParseOpenAiResponseControls(
@@ -6161,7 +6209,7 @@ void TestToolClosingFraming() {
       // answers with a terminal call instead of writing them.
       {"</invoke>\nIt closes an invoke element.", 0, "",
        "</invoke>\nIt closes an invoke element."},
-      {"<｜DSML｜invoke name=\"f\">", 0, "", "<｜DSML｜invoke name=\"f\">"},
+      {"<｜DSML｜ invoke name=\"f\">", 0, "", "<｜DSML｜ invoke name=\"f\">"},
       {"The call opens with `<invoke name=\"f\">` and that is only the opener.",
        0, "",
        "The call opens with `<invoke name=\"f\">` and that is only the "
@@ -6212,9 +6260,9 @@ void TestToolClosingFraming() {
   // As in llama.cpp, DeepSeek output is content outside its native block,
   // which ends the output: client envelopes and closers are never removed.
   const std::string dsml =
-      "\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">\n"
-      "<｜DSML｜parameter name=\"text\" string=\"true\">42"
-      "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+      "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n"
+      "<｜DSML｜ parameter name=\"text\" string=\"true\">42"
+      "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
   const std::vector<Case> deepseek_cases{
       {envelope, 0, "", envelope},
       {"Planning.\n" + envelope, 0, "", "Planning.\n" + envelope},
@@ -6226,7 +6274,7 @@ void TestToolClosingFraming() {
       {"Planning.\n" + envelope + dsml, 1, R"({"text":"42"})",
        "Planning.\n" + envelope},
   };
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = Dialect;
   for (const auto& [format, cases] :
        {std::pair{Format::kQwen, &qwen_cases},
         std::pair{Format::kDeepSeek, &deepseek_cases}})
@@ -6237,7 +6285,7 @@ void TestToolClosingFraming() {
           body["stream"] = stream;
           body["tool_choice"] = "auto";
           FakeBackend backend;
-          backend.tool_format = format;
+          backend.Use(format);
           if (bytewise)
             for (const char byte : item.text)
               backend.pieces.emplace_back(1, byte);
@@ -6684,8 +6732,8 @@ struct DialectRequest {
 };
 
 ToolBoundaryOutput ToolBoundaryRequest(
-    const std::vector<std::string>& pieces,
-    gufo::sampling::JsonConstraint::ToolFormat format, int api, bool stream,
+    const std::vector<std::string>& pieces, Dialect format, int api,
+    bool stream,
     FakeBackend::InitialOutputState initial =
         FakeBackend::InitialOutputState::kContent,
     FakeBackend::FinishReason finish = FakeBackend::FinishReason::kStop,
@@ -6693,7 +6741,7 @@ ToolBoundaryOutput ToolBoundaryRequest(
   using gufo::json::Value;
   FakeBackend backend;
   backend.pieces = pieces;
-  backend.tool_format = format;
+  backend.Use(format);
   backend.initial_output_state_override = initial;
   backend.finish_reason = finish;
   backend.stop_sequence = "HALT";
@@ -6872,7 +6920,7 @@ ToolBoundaryOutput ToolBoundaryRequest(
 }
 
 void TestToolTagBoundaries() {
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = Dialect;
   using Initial = FakeBackend::InitialOutputState;
   using Finish = FakeBackend::FinishReason;
   const auto bytewise = [](const std::string& raw) {
@@ -6909,12 +6957,12 @@ void TestToolTagBoundaries() {
         continue;
       const std::string opening =
           qwen ? "<tool_call>\n<function=record>\n<parameter=text>" + frame
-               : "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"record\">\n"
-                 "<｜DSML｜parameter name=\"text\" string=\"true\">";
+               : "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"record\">\n"
+                 "<｜DSML｜ parameter name=\"text\" string=\"true\">";
       const std::string closing =
           qwen ? frame + "</parameter>" + frame + "</function>\n</tool_call>"
-               : "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</"
-                 "｜DSML｜tool_calls>";
+               : "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</"
+                 "｜DSML｜ calls>";
       for (const std::string value :
            {"", "\r", "\n", " \t\r\n", "café 🍵 \"quoted\" \\",
             "literal <think></think> <tool_call></tool_call> <|im_end|>",
@@ -6959,8 +7007,8 @@ void TestToolTagBoundaries() {
       const std::string call = opening + "value" + closing;
       const std::string noop =
           qwen ? "<tool_call>\n<function=noop>\n</function>\n</tool_call>"
-               : "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"noop\">\n"
-                 "</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+               : "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"noop\">\n"
+                 "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
       for (const auto initial :
            {Initial::kContent, Initial::kReasoning, Initial::kAuto})
         for (const bool implicit : {false, true}) {
@@ -7057,30 +7105,29 @@ void TestToolTagBoundaries() {
 }
 
 void TestStreamingQuotedAndMalformedTools() {
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = Dialect;
   for (const auto format : {Format::kQwen, Format::kDeepSeek}) {
     const bool qwen = format == Format::kQwen;
     const std::string opening =
         qwen ? "<tool_call>\n<function=record>\n"
-             : "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"record\">\n";
+             : "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"record\">\n";
     const auto parameter = [&](const std::string& value) {
       return qwen ? "<parameter=text>\n" + value + "\n</parameter>\n"
-                  : "<｜DSML｜parameter name=\"text\" string=\"true\">" +
-                        value + "</｜DSML｜parameter>\n";
+                  : "<｜DSML｜ parameter name=\"text\" string=\"true\">" +
+                        value + "</｜DSML｜ parameter>\n";
     };
-    const std::string closing =
-        qwen ? "</function>\n</tool_call>"
-             : "</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    const std::string closing = qwen ? "</function>\n</tool_call>"
+                                     : "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
     const auto call = opening + parameter("value") + closing;
     for (const int api : {0, 1, 2}) {
       {
         const std::string data =
-            R"({"literal":"</parameter></｜DSML｜parameter>","phase":"<think></think>","nested":"<tool_call><function=noop>"})";
+            R"({"literal":"</parameter></｜DSML｜ parameter>","phase":"<think></think>","nested":"<tool_call><function=noop>"})";
         const auto raw =
             opening +
             (qwen ? "<parameter=data>\n" + data + "\n</parameter>\n"
-                  : "<｜DSML｜parameter name=\"data\" string=\"false\">" +
-                        data + "</｜DSML｜parameter>\n") +
+                  : "<｜DSML｜ parameter name=\"data\" string=\"false\">" +
+                        data + "</｜DSML｜ parameter>\n") +
             closing;
         std::vector<std::string> pieces;
         for (const char byte : raw)
@@ -7177,19 +7224,19 @@ void TestStreamingQuotedAndMalformedTools() {
 // A parameter the schema rejects ends a streamed call's arguments; neither the
 // rejected parameter nor a later unfinished value is published.
 void TestStreamingStopsAtRejectedParameter() {
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = Dialect;
   for (const auto format : {Format::kQwen, Format::kDeepSeek}) {
     const std::string raw =
         format == Format::kQwen
             ? "<tool_call>\n<function=record>\n<parameter=data>\nnot json\n"
               "</parameter>\n<parameter=text>\nlater value\n</parameter>\n"
               "</function>\n</tool_call>"
-            : "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"record\">\n"
-              "<｜DSML｜parameter name=\"data\" string=\"false\">[]"
-              "</｜DSML｜parameter>\n"
-              "<｜DSML｜parameter name=\"text\" string=\"true\">later value"
-              "</｜DSML｜parameter>\n</｜DSML｜invoke>\n"
-              "</｜DSML｜tool_calls>";
+            : "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"record\">\n"
+              "<｜DSML｜ parameter name=\"data\" string=\"false\">[]"
+              "</｜DSML｜ parameter>\n"
+              "<｜DSML｜ parameter name=\"text\" string=\"true\">later value"
+              "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+              "</｜DSML｜ calls>";
     std::vector<std::string> bytewise;
     for (const char byte : raw)
       bytewise.emplace_back(1, byte);
@@ -7210,7 +7257,7 @@ void TestStreamingStopsAtRejectedParameter() {
 
 void TestIncrementalToolArguments() {
   using gufo::json::Value;
-  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Format = Dialect;
   const std::string value =
       "first line\nliteral </parameter> is data\n"
       "<tool_call> and <|im_end|> stay literal; \"quoted\" \\ café";
@@ -7218,17 +7265,17 @@ void TestIncrementalToolArguments() {
     for (const int api : {0, 1, 2})
       for (const bool reasoning : {false, true}) {
         FakeBackend backend;
-        backend.tool_format = format;
+        backend.Use(format);
         backend.block_after_first_piece = true;
         const bool qwen = format == Format::kQwen;
         const std::string opening =
             qwen ? "<tool_call>\n<function=record>\n<parameter=text>\n"
-                 : "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"record\">\n"
-                   "<｜DSML｜parameter name=\"text\" string=\"true\">";
+                 : "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"record\">\n"
+                   "<｜DSML｜ parameter name=\"text\" string=\"true\">";
         const std::string closing =
             qwen ? "\n</parameter>\n</function>\n</tool_call>"
-                 : "</｜DSML｜parameter>\n</｜DSML｜invoke>\n"
-                   "</｜DSML｜tool_calls>";
+                 : "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+                   "</｜DSML｜ calls>";
         backend.pieces = {(reasoning ? "Check briefly.</think>\n" : "") +
                           opening + value.substr(0, 10)};
         // Exercise every byte boundary, including UTF-8 and escaped JSON.
@@ -7451,9 +7498,7 @@ void TestParallelCallSeparatorIsNotContent() {
     pieces.emplace_back(1, byte);
   for (const int api : {1, 2})
     for (const bool stream : {false, true}) {
-      const auto out = ToolBoundaryRequest(
-          pieces, gufo::sampling::JsonConstraint::ToolFormat::kQwen, api,
-          stream);
+      const auto out = ToolBoundaryRequest(pieces, Dialect::kQwen, api, stream);
       Expect(!out.failed && out.names.size() == 2 && out.content.empty(),
              "Responses and Messages omit whitespace between parallel calls");
     }
@@ -7842,7 +7887,7 @@ void TestProviderToolDialect() {
   // Other dialects' markup, which this dialect treats as ordinary text.
   const std::string foreign =
       "Compare <tool_call>\n<function=weather>\n</function>\n</tool_call>, "
-      "<｜DSML｜tool_calls>, <|tool_call>call:clock{}<tool_call|> and "
+      "<｜DSML｜ calls>, <|tool_call>call:clock{}<tool_call|> and "
       "</invoke>.";
   // The dialect's own marker, quoted as an example.
   const std::string quoted = "Write `<<invoke:clock>>{}` to call it.";
@@ -7960,7 +8005,7 @@ void TestProviderToolDialect() {
                 .unconstrained = unconstrained,
             };
             const auto out =
-                ToolBoundaryRequest(pieces, Format::kJson, api, stream,
+                ToolBoundaryRequest(pieces, Dialect::kJson, api, stream,
                                     item.initial, item.finish, &dialect);
             if (bytewise && item.name == "malformed arguments") {
               // The call was streamed while it could still complete; its
@@ -7995,7 +8040,7 @@ void TestProviderToolDialect() {
     bytes.emplace_back(1, byte);
   const DialectRequest dialect{.id = "ledger", .tools = tools};
   const auto streamed =
-      ToolBoundaryRequest(bytes, Format::kJson, 0, true, Initial::kContent,
+      ToolBoundaryRequest(bytes, Dialect::kJson, 0, true, Initial::kContent,
                           Finish::kLength, &dialect);
   Expect(!streamed.failed &&
              streamed.names == std::vector<std::string>{"weather"} &&
@@ -8006,7 +8051,7 @@ void TestProviderToolDialect() {
          "partial provider markup is not content");
   for (int api = 0; api < 3; ++api) {
     const auto buffered =
-        ToolBoundaryRequest({truncated}, Format::kJson, api, false,
+        ToolBoundaryRequest({truncated}, Dialect::kJson, api, false,
                             Initial::kContent, Finish::kLength, &dialect);
     Expect(!buffered.failed && buffered.names.empty() &&
                Trimmed(buffered.content).empty(),
@@ -8056,7 +8101,8 @@ void TestProviderToolDialect() {
 }
 
 int main() {
-  gufo::models::deepseek_v4_flash::RegisterToolDialect();
+  gufo::ext::RegisterToolDialect(
+      gufo::models::deepseek_v41_flash::ToolDialect());
 #ifdef GUFO_TEST_DEEPSEEK41_TOOLS
   gufo::models::gufo_mine_ds41::RegisterToolDialect();
   TestDeepSeek41ToolHistory();

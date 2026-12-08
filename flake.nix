@@ -19,7 +19,7 @@
     # The repository is private, so use the SSH Git URL rather than the
     # GitHub archive URL.
     deepseek-v41-extension = {
-      url = "git+ssh://git@github.com/AntonioRossi/gufo-extension-deepseek-v4.1?ref=refs/heads/main&rev=43da49e7464f5b3fafd4ce7763adb695d35ce54d";
+      url = "git+ssh://git@github.com/AntonioRossi/gufo-extension-deepseek-v4.1?ref=refs/heads/main&rev=7c4fb22f4b8dbf03be9cfb2ad192760322637f87";
       flake = false;
     };
   };
@@ -290,12 +290,19 @@
             fi
           '';
 
+          # rust-toolchain.toml pins the toolchain that builds Gufo; the
+          # workspace rust-version is the oldest one it promises to build with.
+          msrvToolchain = pkgsSys.rust-bin.stable."${
+            (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.rust-version
+          }.0".minimal;
+
           # compileOnly builds what the check compiles and runs nothing, to
           # fill the compiler caches; warm-caches.yml builds it on main. It
-          # renders the check's script unchanged when false.
-          mkRustCheck = { compileOnly ? false }: pkgsSys.runCommand
-            (if compileOnly then "check-rust-compile" else "check-rust") {
-            nativeBuildInputs = [ rustToolchain pkgsSys.stdenv.cc pkgsSys.pkg-config pkgsSys.python3 pkgsSys.sccache pkgsSys.rsync ];
+          # renders the check's script unchanged when false. msrv only
+          # type-checks the workspace with the oldest supported toolchain.
+          mkRustCheck = { compileOnly ? false, msrv ? false }: pkgsSys.runCommand
+            (if msrv then "check-rust-msrv" else if compileOnly then "check-rust-compile" else "check-rust") {
+            nativeBuildInputs = [ (if msrv then msrvToolchain else rustToolchain) pkgsSys.stdenv.cc pkgsSys.pkg-config pkgsSys.python3 pkgsSys.sccache pkgsSys.rsync ];
             buildInputs = [ pkgsSys.libopus ];
             src = mkFilteredSource {
               # One source list: a new workspace member cannot silently miss CI.
@@ -322,7 +329,13 @@
             cp -r "$src" source
             chmod -R u+w source
             cd source
-          '' + (if compileOnly then ''
+          '' + (if msrv then ''
+            # The pinned toolchain file would select another version.
+            rm rust-toolchain.toml
+            cargo check --workspace --locked --offline --all-targets
+            mkdir -p $out
+            echo "PASS: Rust workspace builds with ${msrvToolchain.version}" > $out/result.txt
+          '' else if compileOnly then ''
             cargo clippy --workspace --locked --offline --all-targets -- -D warnings
             cargo test --workspace --locked --offline --no-run
             mkdir -p $out
@@ -614,7 +627,7 @@
                 cacheDiskStagingBytes = 512;
               };
               dsparkCmd = mkServe {
-                model = "/var/models/ds4.gguf";
+                model = "/var/models/deepseek41.gguf";
                 speculative = "dspark";
                 dsparkModel = "/var/models/dspark.gguf";
                 draftTokens = 3;
@@ -715,6 +728,7 @@
         {
           format = formatCheck;
           rust = rustCheck;
+          rust-msrv = mkRustCheck { msrv = true; };
           static-analysis = staticAnalysisCheck;
           dependency-inventory = dependencyInventoryCheck;
           docs = docsCheck;
@@ -829,9 +843,6 @@
               };
           # Optional benchmark packages: excluded from Gufo, the default
           # development shell and hosted checks.
-          ds4-reference = pkgs.${system}.callPackage ./.devops/nix/ds4-reference.nix {
-            rocmPackages = pkgs.${system}.rocmPackages.gfx1151;
-          };
           llama-cpp-reference = llamaReferences.${system}.release;
           llama-cpp-mtp-reference = llamaReferences.${system}.mtp;
           # Experimental HRX HIP runtime and Gufo wrapped to run on it; not
