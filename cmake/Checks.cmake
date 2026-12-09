@@ -19,7 +19,7 @@ set(gufo_pr_targets
   extension_runtime_test extension_role_test
   transcribe_cli_test json_test json_parse_test json_write_test json_constraint_test json_schema_test gguf_reader_test gguf_header_test safetensors_header_test qwen_config_test qwen_draft_vocab_test
   qwen4exp_continuation_layout_test qwen4exp_dflash2_policy_test
-  qwen4exp_rope_scaling_test qwen4exp_runner_options_test
+  qwen4exp_rope_scaling_test qwen4exp_runner_options_test qwen4exp_weight_source_test
   gguf_identity_test sha256_test
   png_test jpeg_decode_test wav_decode_test audio_decode_test base64_test websocket_frame_test
   http_request_test multipart_test chat_request_test embedding_request_test speech_request_test image_request_test
@@ -45,9 +45,10 @@ set(gufo_pr_targets
   qwen27b_prefill_groups_test qwen38_flash_next_config_test qwen38_flash_next_continuation_identity_test
   qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test qwen3_asr_audio_api_test
   qwen3_asr_config_test qwen3_asr_decode_test qwen3_reranker_probe_test qwen3_reranker_prompt_test
-  qwen3_tts_audio_api_test qwen3_tts_config_test qwen4_35b_a3b_probe_test
-  qwen_chat_template_test qwen_image_21_lora_test qwen_image_21_test qwen_image_21_weights_test
-  qwen_tokenizer_test video_api_test video_jobs_reference_test video_request_test
+  qwen3_tts_audio_api_test qwen3_tts_config_test qwen3_tts_predictor_cpu_test
+  qwen4_35b_a3b_probe_test qwen_chat_template_test qwen_image_21_lora_test
+  qwen_image_21_test qwen_image_21_weights_test qwen_tokenizer_test video_api_test
+  video_jobs_reference_test video_request_test
   # END GENERATED MODEL PR TARGETS
 )
 set(gufo_pr_tests ${gufo_pr_targets})
@@ -63,10 +64,12 @@ endif()
 # The qwen4exp family tests are named qwen4exp.<name> in CTest.
 list(REMOVE_ITEM gufo_pr_tests
   qwen4exp_continuation_layout_test qwen4exp_dflash2_policy_test
-  qwen4exp_rope_scaling_test qwen4exp_runner_options_test)
+  qwen4exp_rope_scaling_test qwen4exp_runner_options_test
+  qwen4exp_weight_source_test)
 list(APPEND gufo_pr_tests
   "qwen4exp\.continuation_layout" "qwen4exp\.dflash2_policy"
-  "qwen4exp\.rope_scaling" "qwen4exp\.runner_options")
+  "qwen4exp\.rope_scaling" "qwen4exp\.runner_options"
+  "qwen4exp\.weight_source")
 # BEGIN GENERATED MODEL CTEST OVERRIDES
 list(REMOVE_ITEM gufo_pr_tests
   deepseek41flash_chat_template_test deepseek41flash_text_contract_test inkling2_policy_test
