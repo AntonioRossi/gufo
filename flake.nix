@@ -1,5 +1,5 @@
 {
-  description = "gufo - Gufo Engine for AMD Strix Halo (gfx1151 GPU)";
+  description = "gufo - Gufo Engine for AMD RDNA 3.5 APUs (gfx1151 Strix Halo, gfx1150 Strix Point)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -7,7 +7,8 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # ROCm 10.1.0 / HIP Clang 24, with gfx1151 binaries on gufo.cachix.org.
+    # ROCm 10.1.0 / HIP Clang 24. gufo.cachix.org serves the math libraries
+    # for the targets the package builds (gfx1150 and gfx1151).
     nixpkgs-rocm10.url = "github:gufo-org/nixpkgs/1a6ba8bc6f744f7a843d025e46bc9911b4b6c37d";
     # Reference ASR/TTS runtime for benchmark comparisons; exposes a
     # ROCm gfx1151 package tuned for Strix Halo.
@@ -19,7 +20,7 @@
     # The repository is private, so use the SSH Git URL rather than the
     # GitHub archive URL.
     deepseek-v41-extension = {
-      url = "git+ssh://git@github.com/AntonioRossi/gufo-extension-deepseek-v4.1?ref=refs/heads/main&rev=7c4fb22f4b8dbf03be9cfb2ad192760322637f87";
+      url = "git+ssh://git@github.com/AntonioRossi/gufo-extension-deepseek-v4.1?ref=refs/heads/main&rev=25d7f3d03edd96c1b67af16708ce5a86152993ba";
       flake = false;
     };
   };
@@ -62,12 +63,24 @@
         pkgs.${system}.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml
       );
 
+      # The package runs on both RDNA 3.5 parts: Gufo's kernels and the ROCm
+      # math libraries carry gfx1150 (Strix Point) and gfx1151 (Strix Halo)
+      # code objects, and the HIP runtime loads those of the GPU it finds.
+      # Each part's code is compiled exactly as a single-target build would.
+      gpuTargets = [ "gfx1150" "gfx1151" ];
+      rocmRdna35 = forAllSystems (
+        system:
+        pkgs.${system}.rocmPackages.overrideScope (
+          _final: prev: { clr = prev.clr.override { localGpuTargets = gpuTargets; }; }
+        )
+      );
+
       gufoPackages = forAllSystems (
         system:
         pkgs.${system}.callPackage ./.devops/nix/scope.nix {
-          inherit revision;
+          inherit revision gpuTargets;
           rustToolchain = rustToolchains.${system};
-          rocmPackages = pkgs.${system}.rocmPackages.gfx1151;
+          rocmPackages = rocmRdna35.${system};
         }
       );
 
