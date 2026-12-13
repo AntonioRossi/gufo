@@ -20,24 +20,6 @@
         "type": "github"
       }
     },
-    "deepseek-v41-extension": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1797162846,
-        "narHash": "sha256-g/tYTE6td7OABgBaboJwAhibrmcdzIilFPjh7Knl03w=",
-        "ref": "refs/heads/main",
-        "rev": "25d7f3d03edd96c1b67af16708ce5a86152993ba",
-        "revCount": 15,
-        "type": "git",
-        "url": "ssh://git@github.com/AntonioRossi/gufo-extension-deepseek-v4.1"
-      },
-      "original": {
-        "ref": "refs/heads/main",
-        "rev": "25d7f3d03edd96c1b67af16708ce5a86152993ba",
-        "type": "git",
-        "url": "ssh://git@github.com/AntonioRossi/gufo-extension-deepseek-v4.1"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1792773339,
@@ -73,7 +55,6 @@
     "root": {
       "inputs": {
         "audio-cpp": "audio-cpp",
-        "deepseek-v41-extension": "deepseek-v41-extension",
         "nixpkgs": "nixpkgs",
         "nixpkgs-rocm10": "nixpkgs-rocm10",
         "rust-overlay": "rust-overlay"

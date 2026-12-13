@@ -16,13 +16,6 @@
       url = "github:0xShug0/audio.cpp";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # Community DeepSeek V4.1 Flash extension, pinned to the tested commit.
-    # The repository is private, so use the SSH Git URL rather than the
-    # GitHub archive URL.
-    deepseek-v41-extension = {
-      url = "git+ssh://git@github.com/AntonioRossi/gufo-extension-deepseek-v4.1?ref=refs/heads/main&rev=25d7f3d03edd96c1b67af16708ce5a86152993ba";
-      flake = false;
-    };
   };
 
   # Prebuilt outputs that cache.nixos.org lacks (patched ROCr, gufo, the
@@ -35,7 +28,7 @@
   };
 
   outputs =
-    { self, nixpkgs, nixpkgs-rocm10, audio-cpp, rust-overlay, deepseek-v41-extension }:
+    { self, nixpkgs, nixpkgs-rocm10, audio-cpp, rust-overlay }:
     let
       # Strix Halo is a Linux x86-64-only target (see README non-goals).
       forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" ];
@@ -822,12 +815,9 @@
         system:
         let
           base = gufoPackages.${system}.gufo;
-          withExtension = base.override {
-            extensions = [ deepseek-v41-extension ];
-          };
         in
         {
-          default = withExtension;
+          default = base;
           # Explicit qualification suites stay out of `nix flake check`.
           inherit (allChecks.${system}) h3-manifest h3-quality h3-ml-quality static-analysis;
           # check-rust and check-tests compiled without running anything, to
@@ -840,7 +830,7 @@
           release = base.override { inherit releaseVersion; extensionsFromLock = true; };
           # The gpu-test configuration with its assertions, which Devlab's
           # functional correctness runs against (docs: tests/functional/README.md).
-          checked = withExtension.override { checked = true; };
+          checked = base.override { checked = true; };
           # gufo with its extension SDK, for `gufo extension install`.
           sdk = gufoPackages.${system}.extensionModules.withSdk base;
           release-sdk = gufoPackages.${system}.extensionModules.withSdk
