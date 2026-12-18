@@ -754,6 +754,13 @@ public:
     leases_.Get();
     return registration;
   }
+  TextLoraRegistration RegisterSteering(const std::string& path,
+                                        TextAdapterKind kind) override {
+    auto registration = factors_.Track(
+        [&] { return hip::RegisterQwenSteering(*model_, path, kind); });
+    leases_.Get();
+    return registration;
+  }
   void Install(
       TextRunnerState& state,
       std::shared_ptr<const TextLoraSelection> selection) const override {
@@ -973,12 +980,17 @@ public:
     return TextHiddenStateEncoding{
         .width = model_->GetConfig().hidden_size,
         .max_tokens = max_context_,
+        .layer_count = model_->GetConfig().num_layers,
     };
   }
 
   // Runs on a private executor, never on a component-cache slot, so sessions,
-  // prefix caches and snapshots are untouched. The capture is the last
-  // decoder layer's residual output before output_norm (prefill_chunk.cpp).
+  // prefix caches and snapshots are untouched. The capture is each selected
+  // decoder layer's residual output, by default the last layer's before
+  // output_norm (prefill_chunk.cpp). One prompt pass taps at most
+  // kMaxTargetLayerTaps layers, so a longer selection runs one pass per group
+  // of layers, each from an empty context; every pass does the same
+  // arithmetic for the layers it taps.
   [[nodiscard]] TextHiddenStateStatus EncodeHiddenStates(
       const TextHiddenStateRequest& request, TextHiddenStates* states,
       std::string* error) const override {
@@ -1004,6 +1016,13 @@ public:
         }))
       return finish(TextHiddenStateStatus::kInvalidInput,
                     "prompt token is outside the model vocabulary");
+    const auto layers = request.layers;
+    if (!layers.empty() && (layers.back() >= model_->GetConfig().num_layers ||
+                            std::ranges::adjacent_find(
+                                layers, std::greater_equal{}) != layers.end()))
+      return finish(TextHiddenStateStatus::kInvalidInput,
+                    "hidden-state layers must be strictly ascending decoder "
+                    "layer indices");
 
     std::lock_guard lock(hidden_state_mutex_);
     try {
@@ -1020,17 +1039,32 @@ public:
           executor.Reset();
         }
       } release{executor};
-      executor.Reset();
-      executor.SetCancellationCheck(request.is_cancelled);
-      executor.SetPromptHiddenCapture(true);
-      (void)executor.ForwardPromptBatch(tokens, 0, false);
+      constexpr std::size_t kTaps = hip::QwenGpuArena::kMaxTargetLayerTaps;
       const std::size_t width = model_->GetConfig().hidden_size;
-      const auto hidden = executor.GetPromptHiddenStates();
-      if (hidden.size() != tokens.size() * width)
-        throw std::logic_error("Qwen hidden-state capture size mismatch");
+      const std::size_t blocks = std::max<std::size_t>(layers.size(), 1);
+      std::vector<float> values(tokens.size() * blocks * width);
+      std::size_t first = 0;
+      do {
+        const auto group =
+            layers.subspan(first, std::min(kTaps, layers.size() - first));
+        executor.Reset();
+        executor.SetCancellationCheck(request.is_cancelled);
+        executor.SetPromptHiddenCapture(true, group);
+        (void)executor.ForwardPromptBatch(tokens, 0, false);
+        // [token][tap][width]; an empty group captures the last layer alone.
+        const std::size_t row = std::max<std::size_t>(group.size(), 1) * width;
+        const auto hidden = executor.GetPromptHiddenStates();
+        if (hidden.size() != tokens.size() * row)
+          throw std::logic_error("Qwen hidden-state capture size mismatch");
+        for (std::size_t token = 0; token < tokens.size(); ++token)
+          std::copy_n(hidden.data() + (token * row), row,
+                      values.data() + ((token * blocks + first) * width));
+        first += group.size();
+      } while (first < layers.size());
       states->rows = tokens.size();
       states->width = width;
-      states->values.assign(hidden.begin(), hidden.end());
+      states->values = std::move(values);
+      states->layers.assign(layers.begin(), layers.end());
     } catch (const hip::QwenPrefillCancelled&) {
       return finish(TextHiddenStateStatus::kCancelled,
                     "hidden-state encoding cancelled");
@@ -1471,18 +1505,14 @@ std::optional<std::uint32_t> FitVerifierRows(
     return widest;
   const auto state =
       *ordinary.per_request_state_bytes + *ordinary.temporary_scratch_bytes;
-  std::optional<std::uint32_t> shared;
-  for (auto rows = widest; rows >= hip::kSsmReplayCapacity; rows /= 2) {
-    const auto fit =
-        mem::FitSessions(sessions, state + ExtraReplayBytes(config, rows),
-                         ordinary.demand_mapped_state_bytes.value_or(0),
-                         *ordinary.state_capacity_bytes);
-    if (fit.kind == mem::SessionFit::Kind::kFits)
-      return rows;
-    if (!shared && fit.kind == mem::SessionFit::Kind::kShared)
-      shared = rows;
-  }
-  return shared;
+  return SelectVerifierRows(
+      widest, static_cast<std::uint32_t>(hip::kSsmReplayCapacity),
+      [&](std::uint32_t rows) {
+        return FitVerifierRowWidth(
+            sessions, state + ExtraReplayBytes(config, rows),
+            ordinary.demand_mapped_state_bytes.value_or(0),
+            *ordinary.state_capacity_bytes);
+      });
 }
 
 std::shared_ptr<ext::TextModelRunner> CreateQwenTextRunner(

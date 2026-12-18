@@ -313,18 +313,28 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+/// Whether `runner`'s model writes Qwen tool values without framing newlines
+/// for `request`: its ToolGrammarSyntax spells them
+/// `<parameter=K>V</parameter>`, as MiMo's template does, rather than Qwen's
+/// `<parameter=K>\nV\n</parameter>`.
+[[nodiscard]] bool QwenVerbatimValues(const TextModelRunner& runner,
+                                      const ChatRequest& request);
+
 /// Build output constraints and attach server-authored instructions as framing,
 /// preserving client message content and the model's native prompt layout.
 /// `tool_format` receives the built-in format the request was constrained
 /// with (none for a provider syntax) and `tool_dialect` the runner's dialect
 /// identity, which the response parsers select by. Throws
 /// std::invalid_argument for an identity that is neither built in nor
-/// registered.
+/// registered. `initial_override` replaces runner.InitialOutputState(request),
+/// for a TP2 worker that rebuilds rank 0's constraint without the request's
+/// messages.
 [[nodiscard]] std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
     std::optional<sampling::JsonConstraint::ToolFormat>* tool_format = nullptr,
-    std::string* tool_dialect = nullptr);
+    std::string* tool_dialect = nullptr,
+    std::optional<InitialOutputState> initial_override = std::nullopt);
 
 }  // namespace gufo::server
 
