@@ -452,6 +452,9 @@ three rules under `src/`, with exceptions recorded in
   limit. Existing large files are capped at their length; `src/models/` is
   exempt.
 
+`checks.yml` runs the script before anything else, so a pull request that
+breaks a rule fails in seconds rather than after the CPU build.
+
 A moved file fails at its new path until its entry in the baseline names it.
 After files shrink, merge or disappear, run
 `python3 tools/ci/check-source-layout.py --tighten` to lower caps and drop
@@ -599,9 +602,15 @@ Record hardware/software identities and the exact timed scope. Use
 
 The `PR title` workflow runs
 [`tools/ci/check-benchmarks-fresh.py`](../../tools/ci/check-benchmarks-fresh.py)
-on pull requests titled `perf`, and on `feat` pull requests that change a
-kernel file from
-[`tools/ci/benchmark-kernel-paths.json`](../../tools/ci/benchmark-kernel-paths.json).
+on every pull request. Only the release pull request (release-please's
+`release-please--*` branch) must pass it: there it runs with `--release` over
+everything since the previous `v*` tag, whatever the title. On other pull
+requests it runs with `--advisory`: it writes the same summary for pull
+requests titled `perf`, and for `feat` pull requests that change a kernel file
+from
+[`tools/ci/benchmark-kernel-paths.json`](../../tools/ci/benchmark-kernel-paths.json),
+but never fails. A missing re-measurement then blocks the release instead of
+the change.
 Changes to `docs/`, `.github/`, `tools/ci/`, tests, Markdown and a model's
 `functional/`, `reference/` and `tools/` directories under `src/models/<model>/`
 are never measured; `gufo.benchmarks.CODE_PATHSPEC` defines that list once.

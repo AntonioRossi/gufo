@@ -4,7 +4,8 @@
   "model": {
     "id": "DeepSeek-V4.1-Flash-1017",
     "docs": "deepseek-v4.1-flash",
-    "label": "DS4.1 Flash UD-IQ2_XXS"
+    "label": "DS4.1 Flash UD-IQ2_XXS",
+    "tp2_label": "DS4.1 Flash UD-Q2_K_XL"
   },
   "files": {
     "gguf": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf (the Q5_K Engram as the sixth shard)",
@@ -59,7 +60,7 @@
         131072,
         262144,
         524288,
-        1040384
+        1000000
       ],
       "context": 133760,
       "depth_tolerance": 0.005,
@@ -73,7 +74,20 @@
       "depth_workloads": {
         "65536": "story"
       },
-      "long_context": 1048576
+      "long_context": 1048576,
+      "tp2_depths": [
+        4096,
+        8192,
+        12288,
+        16384,
+        32768,
+        65536,
+        131072,
+        262144,
+        524288,
+        1000000
+      ],
+      "tp2_context": 1048576
     },
     "single-drafter": {
       "title": "Single user, DSpark",
@@ -92,7 +106,7 @@
         131072,
         262144,
         524288,
-        1040384
+        1000000
       ],
       "context": 133760,
       "depth_tolerance": 0.005,
@@ -125,7 +139,20 @@
           }
         }
       },
-      "long_context": 1048576
+      "long_context": 1048576,
+      "tp2_depths": [
+        4096,
+        8192,
+        12288,
+        16384,
+        32768,
+        65536,
+        131072,
+        262144,
+        524288,
+        1000000
+      ],
+      "tp2_context": 1048576
     },
     "multi-ar": {
       "title": "Multiple users, autoregressive",

@@ -1161,6 +1161,41 @@ void TestSnapshotCeilingBudgetsStateWhereCharged() {
   Expect(SnapshotCeilingBytes(roomy) == 140 * gib - reserve - 6 * gib,
          "without GTT figures the cgroup and host terms decide");
 
+  // A Kubernetes pod (#2159): memory.max = 93 GiB, /proc/meminfo the host's,
+  // 20 GiB of GTT with 15.6 GiB used by session state. A heap that small
+  // leaves the caches in pinned and managed host memory, which the GTT
+  // figures do not count, so free GTT does not bound them.
+  HostMemorySample pod{.available = 102 * gib,
+                       .total = 128 * gib,
+                       .cgroup_limit = 93 * gib,
+                       .gtt_total = 20 * gib,
+                       .gtt_used = 15613 * mib,
+                       .gtt_charged = false};
+  pod.cgroup_available = 92 * gib;
+  const auto pod_terms = SnapshotCeilingTerms(pod, reserve);
+  Expect(pod_terms.gtt == unbounded,
+         "with the host's /proc/meminfo free GTT does not bound host memory");
+  Expect(SnapshotCeilingBytes(pod) == 92 * gib - reserve &&
+             PinnableBytes(pod) == 92 * gib,
+         "the pod's caches get its cgroup room");
+  pod.gtt_charged = std::nullopt;
+  pod.outstanding = 4 * gib;
+  Expect(SnapshotCeilingBytes(pod) == 92 * gib - reserve - 4 * gib,
+         "until the charge is measured, state comes off the cgroup room");
+  // GTT that covers host memory (within the background floor) makes the
+  // caches device pages, which GTT counts: free GTT bounds them again.
+  HostMemorySample covered = pod;
+  covered.gtt_total = 120 * gib;
+  covered.gtt_used = 110 * gib;
+  Expect(SnapshotCeilingTerms(covered, reserve).gtt ==
+                 10 * gib - reserve - 4 * gib &&
+             SnapshotCeilingBytes(covered) == 10 * gib - reserve - 4 * gib,
+         "where the heap covers host memory free GTT bounds the caches");
+  covered.total = 0;
+  Expect(SnapshotCeilingTerms(covered, reserve).gtt ==
+             10 * gib - reserve - 4 * gib,
+         "without MemTotal the GTT term stays");
+
   // A 96 GiB carve-out holds session state in VRAM: GTT headroom bounds the
   // ceiling but takes no state, and the host term stays.
   HostMemorySample carve = uncharged;
@@ -1943,6 +1978,8 @@ void TestProviderToolDialectSelection() {
     raw.syntax_ = Constraint::Syntax(Constraint::ToolFormat::kQwen);
     Expect(!gufo::server::QwenVerbatimValues(raw, request),
            "Qwen's own spelling frames values with newlines");
+    Expect(!gufo::server::QwenCompactCallHeader(raw, request),
+           "Qwen's own header ends reasoning after a newline");
     raw.syntax_.name_prefix = "<function=";
     raw.syntax_.name_suffix = ">";
     raw.syntax_.close = "</function></tool_call>";
@@ -1951,6 +1988,11 @@ void TestProviderToolDialectSelection() {
     raw.syntax_.tagged->value_close = "</parameter>";
     Expect(gufo::server::QwenVerbatimValues(raw, request),
            "a compact Qwen spelling writes values verbatim");
+    Expect(gufo::server::QwenCompactCallHeader(raw, request),
+           "a compact Qwen header ends reasoning without a newline");
+    raw.syntax_.reasoning_header = false;
+    Expect(!gufo::server::QwenCompactCallHeader(raw, request),
+           "a grammar whose headers never end reasoning has none to parse");
   }
   // Under the ban, a grammar close that extends the parser's is strict, the
   // thought is required and the parser's close ends the answer: Inkling's

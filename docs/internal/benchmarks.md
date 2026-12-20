@@ -28,6 +28,12 @@ the `<!-- bench:<id> -->` markers from it. Workloads and table layouts are
 declared in `docs/internal/models/<model>/artifacts/bench.json`; the
 `benchmark-model` skill in `.agents/skills` describes the procedure.
 
+Companion and studio models (ASR, TTS, image, embedding, reranking) run
+through the same driver with `--weights` set to their snapshot directories,
+for Gufo only; `tools/bench/bench-model.py <model>` finds the weights, unloads
+llama-swap, waits for the GPU to cool and contains each table. Their tables
+also write [samples](#samples).
+
 Reference runtimes are explicitly selected Nix packages, excluded from Gufo,
 the normal development shell and hosted checks:
 
@@ -73,6 +79,32 @@ sets both counts; 0 times cold starts, for experiments only. Each run's notes
 record the count. Cells stay the mean (± sd above one repetition): once the
 cold sample is excluded the repetitions are warm, and at the default single
 repetition mean and median are the same sample.
+
+## Samples
+
+A companion or studio model's run also writes what it produced, so readers
+can hear and see the output the numbers belong to. They live in
+`docs/internal/models/<model>/samples/`, beside `benchmarks.json`, and the
+website syncs both from `main`:
+
+- `samples.json` (`"schema": "gufo-benchmark-samples/1"`) lists each sample:
+  its `id`, `kind` (`transcription`, `speech` or `image`), file (`audio` or
+  `image`), what produced it (input text, prompt, seed, steps, size, variant)
+  and its timings.
+- Audio is Opus (32 kb/s for a recording, 48 kb/s for generated speech) and
+  images WebP at quality 82, so a model's samples stay under 2 MiB.
+- `words` are live captions: each word with the time, from the start of the
+  audio, that Qwen3-ASR's live transcription (`/v1/realtime`) sent it while
+  the audio streamed at its own pace. They show what a listener reading live
+  captions sees, delay included. Generated speech is captioned the same way,
+  which also shows whether it says its input. Qwen3-ASR returns no word
+  timestamps, so no caption is aligned after the fact.
+
+Only recordings the repository may publish are used: the ASR sample is
+`tests/functional/fixtures/audio/clear-english-voice.wav`, and the TTS Base
+voice is cloned from it. `python3 tools/ci/check-benchmarks.py` checks that
+every listed file exists, no other file is in `samples/`, and the directory
+stays within its size budget.
 
 ## Results file
 
@@ -212,10 +244,11 @@ kernel microbenchmarks and quality results. Another platform is no reason to
 keep a table by hand: its results go in the same file under a
 `@<platform-slug>` marker, as the Qwen3.8 27B Strix Point table does.
 
-The re-measure rule: a `perf` pull request, or a `feat` one touching kernel
-paths, updates the `benchmarks.json` of each model whose `model.sources` it
-changes with a Gufo run of its code (matching `patch_id`, or a `version` on
-the branch with no later code change) that re-measures every measured point
+The re-measure rule: before a release, the `benchmarks.json` of each model
+whose `model.sources` changed since the previous release holds a Gufo run of
+the release's code (matching `patch_id`, or a `version` on
+the branch with no later code change; for a single `perf` pull request, or a
+`feat` one touching kernel paths, the same rule is advisory) that re-measures every measured point
 of its derived highlights at depths up to 131,072 (without any, one of the
 profile's required suites); deeper canonical depths, up to `max_context`, are
 measured in campaigns and releases, not per pull request. Models
@@ -238,15 +271,16 @@ each suite whose `fixed` settings or metrics differ from the profile's, and a
 `bench.json` that measures a drafter other than `model.drafter`.
 
 The LLM depth grid is 0, 4,096, 8,192, 16,384, 32,768, 65,536, 131,072,
-262,144, 524,288 and 1,048,576 tokens. Its `context_fit` keeps the depths
+262,144, 524,288 and 1,000,000 tokens. Its `context_fit` keeps the depths
 where a whole turn (depth, prompt and output) fits `model.max_context`, then
 adds the deepest 4,096-aligned depth that still fits. Each depth fits with its
 depth tolerance free (`gufo.benchmarks.DEPTH_TOLERANCE`, 0.5% and at least 32
 tokens, model-bench's default `depth_tolerance`): a prefix estimated from a
 short tokenizer probe can come out that much longer, and the server cannot
-exceed the model's context. That gives 258,048 for a 262,144-token model and
-1,040,384 for a 1,048,576-token one (1,044,480 plus its 5,222-token tolerance
-and the turn would overflow it). A `bench.json` single-user table lists every
+exceed the model's context. That gives 258,048 for a 262,144-token model. The
+grid stops at 1,000,000, below the 1,040,384 that would fit a 1,048,576-token
+model: at that depth greedy decoding can end before its 128 tokens, so a
+1,048,576-token model's deepest depth is 1,000,000. A `bench.json` single-user table lists every
 canonical depth, each fitting its `context` or `long_context` with the
 tolerance free; depths beyond `context` run on a second server started with
 `long_context` tokens. `run --context N` caps every server, so a depth that
@@ -413,7 +447,7 @@ NLL/perplexity, top-1 agreement, and top-k overlap as applicable. Aggregates
 are over scored positions. A changed tokenizer, template, suite, or history
 changes the comparison identity.
 
-Capability evaluation is separate: [gufo eval](../cli.md#measuring) grades free-running
+Capability evaluation is separate: [gufo eval](../cli/measure.md) grades free-running
 answers through the OpenAI-compatible server.
 
 ## Focused kernel measurements
