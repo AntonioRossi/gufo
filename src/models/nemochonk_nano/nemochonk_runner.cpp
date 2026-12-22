@@ -14,14 +14,17 @@
 #include <array>
 #include <cmath>
 #include <exception>
+#include <filesystem>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/experimental/admission_query.hpp>
 #include <gufo/ext/experimental/device_error.hpp>
+#include <gufo/ext/experimental/expert_stream.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/options.hpp>
 #include <gufo/ext/sampling.hpp>
 #include <gufo/ext/sha256.hpp>
 #include <gufo/ext/transfer_pool.hpp>
@@ -62,11 +65,17 @@ constexpr std::string_view kModelId = "nemochonk-nano-95b-a7b-q4";
 constexpr std::string_view kStateAbi = "nemochonk-hip-v1";
 /// Layer groups a pass may be split into (40 trunk blocks).
 constexpr std::size_t kMaxLayerGroups = 8;
+/// Streamed experts: host memory left free after the expert cache (the first
+/// prompt's buffers, transient peaks, margin against swap), and the automatic
+/// RAM prompt-cache budget per session, which would otherwise take half of
+/// the memory the cache grows into.
+constexpr std::size_t kExpertHeadroomBytes = std::size_t{2} << 30;
+constexpr std::size_t kStreamedPromptCacheShareBytes = std::size_t{1} << 30;
 /// Prompt tokens of a pass while another request could join or decodes: an
 /// arrival waits for at most one such pass (about 0.9 s). Prefill runs as fast
 /// in these passes as in Engine::kPassRows ones (2,346 against 2,341 tok/s on
 /// a 30,000-token prompt).
-constexpr std::size_t kSharedPassTokens = 2048;
+constexpr std::size_t kSharedPassTokens = Engine::kSharedPassRows;
 /// Most sessions of one batched decode step that draft (DecodeBatch).
 constexpr std::size_t kDraftBatchSessions = 2;
 
@@ -321,7 +330,7 @@ public:
     // With the mmproj (--mmproj): images in user and tool messages.
     c.supports_vision = vision_ != nullptr;
     // Checkpoints inside a pass are captured in place (PrefillThrough), so
-    // prompt passes keep Engine::kPassRows rows.
+    // prompt passes keep their Engine::PassLimit() rows.
     c.in_pass_checkpoint = true;
     c.max_in_pass_checkpoints =
         static_cast<std::size_t>(Engine::kMaxPassCheckpoints);
@@ -366,6 +375,14 @@ public:
     if (const auto memory = gufo::hip::QueryAdmissionMemory())
       c.state_capacity_bytes = memory->free_bytes;
     c.retained_snapshot_capacity_bytes = g::HostSnapshotBudgetBytes();
+    // Streamed experts: serving sizes the expert cache after the sessions
+    // and the prompt cache, whose automatic budget is then a fixed share.
+    if (auto* store = e.expert_store()) {
+      c.expert_cache.store = store;
+      c.expert_cache.headroom_bytes = kExpertHeadroomBytes;
+      c.expert_cache.prompt_cache_share_per_session_bytes =
+          kStreamedPromptCacheShareBytes;
+    }
     c.retained_snapshot_ceiling_bytes = g::HostSnapshotCeilingBytes();
     c.requires_device_runtime_lock = true;
     c.demand_mapped_state_bytes = e.demand_mapped_bytes();
@@ -579,8 +596,7 @@ public:
       st.verifier->BeginRequest();
   }
 
-  /// Nothing runs: the wide prefill scratch gives its pages back until the
-  /// next long prompt.
+  /// Reclaim wide scratch left by a prompt that stopped between passes.
   void Idle() const override {
     const std::lock_guard lock(access_->mutex);
     (void)hipStreamSynchronize(access_->engine->stream());
@@ -588,7 +604,7 @@ public:
   }
 
   // ---- execution ----
-  /// One engine pass (at most Engine::kPassRows tokens and
+  /// One engine pass (at most Engine::PassLimit() tokens and
   /// `max_input_tokens`) from the session's position. Logits only for the
   /// prompt's last token. Cancellation takes effect between calls, so within
   /// one pass.
@@ -605,10 +621,11 @@ public:
     const auto& st = Require(state);
     if (offset != st.session().position() || offset >= prompt.size())
       return std::nullopt;
-    const Engine& e = engine();
-    const std::size_t n = PassTokens(prompt, offset, max_input_tokens);
+    const std::lock_guard lock(access_->mutex);
+    Engine& e = *access_->engine;
+    const std::size_t n = PassTokens(e, prompt, offset, max_input_tokens);
     // A capture needs the whole pass at once (its wide scratch mapped).
-    if (!e.CanCaptureInPass(offset, n, boundary) || !e.CanPrefillPassRows(n))
+    if (!e.CanCaptureInPass(offset, n, boundary) || !e.PreparePassRows(n))
       return std::nullopt;
     return e.PrefillCheckpointScratchBytes();
   }
@@ -838,12 +855,21 @@ public:
         speculative::SpeculativeVerifier::StepResult result;
         try {
           const std::lock_guard lock(access_->mutex);
-          st.executor->SetSampledScreen(NemoChonkSampledScreen(working));
-          result = st.verifier->VerifyStep(
-              current, static_cast<std::uint32_t>(st.session().position()),
-              current[0], tok_->eos_id(), static_cast<std::uint32_t>(budget),
-              working);
-          spec_->SettleAll();
+          std::optional<speculative::SpeculativeVerifier::StepResult> tree;
+          if (working.config().can_use_unmodified_argmax() &&
+              !working.config().logprobs)
+            tree = st.executor->TryVerifyGreedyTree(
+                current[0], static_cast<std::uint32_t>(budget));
+          if (tree.has_value()) {
+            result = std::move(*tree);
+          } else {
+            st.executor->SetSampledScreen(NemoChonkSampledScreen(working));
+            result = st.verifier->VerifyStep(
+                current, static_cast<std::uint32_t>(st.session().position()),
+                current[0], tok_->eos_id(), static_cast<std::uint32_t>(budget),
+                working);
+            spec_->SettleAll();
+          }
         } catch (...) {
           spec_->Abandon();
           st.pending.reset();
@@ -920,13 +946,13 @@ private:
   }
 
   /// The tokens one engine pass from `offset` runs (at most
-  /// Engine::kPassRows and `max_input_tokens`).
+  /// Engine::PassLimit() and `max_input_tokens`).
   [[nodiscard]] static std::size_t PassTokens(
-      std::span<const g::TextRunnerToken> prompt, std::size_t offset,
-      std::size_t max_input_tokens) {
+      const Engine& e, std::span<const g::TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens) {
     return std::min<std::size_t>({prompt.size() - offset,
                                   std::max<std::size_t>(max_input_tokens, 1),
-                                  static_cast<std::size_t>(Engine::kPassRows)});
+                                  e.PassLimit()});
   }
 
   /// One engine pass from the session's position. Logits only for the
@@ -945,7 +971,8 @@ private:
           "NemoChonk prefill offset does not match the session position");
     if (offset >= prompt.size())
       throw std::logic_error("NemoChonk prefill has no input");
-    const std::size_t n = PassTokens(prompt, offset, max_input_tokens);
+    const std::size_t n =
+        PassTokens(engine(), prompt, offset, max_input_tokens);
     if (offset + n > max_context_)
       throw std::runtime_error("NemoChonk prompt exceeds the context");
     const auto& e0 = engine();
@@ -1006,6 +1033,11 @@ private:
       st.Invalidate();
       throw;
     }
+    // Both paths synchronize the prefill pass before returning, and any
+    // in-pass checkpoint consumers have returned. Decode uses its own
+    // scratch, so give the wide mapping back before generation starts.
+    if (last)
+      access_->engine->ReleasePrefillScratch();
     st.slot().has_logits = last;
     return {.consumed_tokens = n, .decode_ready = last};
   }
@@ -1251,7 +1283,10 @@ cache::Identity BuildIdentity(const g::TextRunnerOptions& options,
      << " mqa:" << layout.mqa_blocks() << " gdp:" << layout.gdp_blocks()
      << " chunk_rows:" << kRowsPerChunk << '\n'
      << "max_context=" << engine.max_context() << '\n'
-     << "pass_rows=" << Engine::kPassRows << '\n'
+     << "pass_rows=" << engine.PassLimit()
+     << '\n'
+     // Streamed blocks run unfolded experts: their states differ.
+     << (engine.expert_store() ? "routed_experts=streamed\n" : "")
      << "speculative=" << speculative << "\nadapters=none\n";
   const auto text = id.str();
   return {text.begin(), text.end()};
@@ -1305,13 +1340,46 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
         max_context = NativeContext(*reader);
       }
     }
+    ExpertStreaming streaming;
+    if (const auto* stream =
+            ext::FindOption<bool>(options.provider_options, "--stream-experts"))
+      streaming.stream = *stream;
+    if (const auto* bytes = ext::FindOption<std::int64_t>(
+            options.provider_options, "--expert-cache-bytes")) {
+      if (*bytes <= 0) {
+        if (error)
+          *error = "nemochonk: --expert-cache-bytes must be positive";
+        return nullptr;
+      }
+      streaming.cache_bytes = static_cast<std::uint64_t>(*bytes);
+    }
+    if (!options.vision_model_path.empty()) {
+      std::error_code size_error;
+      const auto bytes =
+          std::filesystem::file_size(options.vision_model_path, size_error);
+      if (!size_error)
+        streaming.other_resident_bytes = bytes;
+    }
     auto access = std::make_shared<EngineAccess>();
     access->engine = Engine::Load(options.model_path, max_context, &why,
-                                  mtp_path, options.reader);
+                                  mtp_path, options.reader, streaming);
     if (!access->engine) {
       if (error)
         *error = "nemochonk: " + why;
       return nullptr;
+    }
+    if (access->engine->expert_store()) {
+      const ExpertStreamingDecision& d = access->engine->streaming_decision();
+      const std::string resident =
+          std::to_string(access->engine->weight_bytes() >> 20) +
+          " MiB resident weights";
+      server::Logger::Info(
+          "nemochonk",
+          d.automatic
+              ? "the model needs " + std::to_string(d.needed_bytes >> 20) +
+                    " MiB and " + std::to_string(d.available_bytes >> 20) +
+                    " MiB is available: streaming routed experts, " + resident
+              : "streaming routed experts: " + resident);
     }
     const core::GgufReader& reader = access->engine->reader();
     auto tok = nt::Tokenizer::CreateFromGguf(reader, &why);

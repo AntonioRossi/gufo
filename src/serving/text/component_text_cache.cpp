@@ -253,11 +253,10 @@ struct ComponentTextCache::Impl {
     return queue ? queue->WritesAhead(id) : SIZE_MAX;
   }
   // How long `candidate` alone is worth waiting for: its saving, within
-  // kWriteWaitCap for a prefix of the prompt and other_write_wait_cap for
-  // another conversation's write.
+  // own_write_wait_cap for a prefix of the prompt, else other_write_wait_cap.
   double WaitSeconds(const WriteCandidate& candidate) const {
     const auto cap = candidate.own
-                         ? std::chrono::duration<double>(kWriteWaitCap)
+                         ? std::chrono::duration<double>(own_write_wait_cap)
                          : std::chrono::duration<double>(other_write_wait_cap);
     return std::min(candidate.saved, cap.count());
   }
@@ -386,9 +385,8 @@ struct ComponentTextCache::Impl {
         const auto now = Clock::now();
         auto until = now;
         for (const auto& candidate : worthy) {
-          const auto cap = candidate.own
-                               ? std::chrono::milliseconds(kWriteWaitCap)
-                               : other_write_wait_cap;
+          const auto cap =
+              candidate.own ? own_write_wait_cap : other_write_wait_cap;
           until = std::max(
               until,
               std::min(
@@ -544,7 +542,7 @@ struct ComponentTextCache::Impl {
                : nullptr;
   }
   cache::DiskFileId nonce{};
-  Events events;
+  Events events{identity, digest};
   // Durable descriptions in the index retain a Store facade until index and
   // retention teardown have finished using its publication pins.
   std::unique_ptr<cache::DiskStore> disk;
@@ -594,9 +592,14 @@ struct ComponentTextCache::Impl {
   // writing at about 0.4 GB/s published 2 s in, and the 5 s cap timed out
   // on the two queued behind it.
   static constexpr std::chrono::milliseconds kOtherWriteWaitCap{1500};
-  // kOtherWriteWaitCap, or a test's WriteWaitTesting at construction.
-  std::chrono::milliseconds other_write_wait_cap{
-      write_wait_testing ? write_wait_testing->other_cap : kOtherWriteWaitCap};
+  // kOtherWriteWaitCap and kWriteWaitCap, or a test's WriteWaitTesting at
+  // construction; 32-bit, so sizeof(Impl), which is charged, stays the same.
+  using WaitCap = std::chrono::duration<std::int32_t, std::milli>;
+  WaitCap other_write_wait_cap{std::chrono::duration_cast<WaitCap>(
+      write_wait_testing ? write_wait_testing->other_cap : kOtherWriteWaitCap)};
+  WaitCap own_write_wait_cap{std::chrono::duration_cast<WaitCap>(
+      write_wait_testing ? write_wait_testing->own_cap.value_or(kWriteWaitCap)
+                         : kWriteWaitCap)};
   // After this many consecutive timeouts a slot's acquires wait at most
   // once in 2^kWriteWaitBackoffSteps (AwaitWrites): at most 5 s per 16
   // turns for a write that cannot finish in time. The count is per slot, not
@@ -838,6 +841,7 @@ struct ComponentTextCache::Impl {
     // RAM cache limit for a runner that pins its slots; computed before the
     // branch below so a short host refuses the load before anything commits.
     std::size_t pinned{}, limit{}, borrowable{}, own_grant{};
+    mem::UsableBorrow usable{};
     if (ram_enabled && resources->commit_backing) {
       const auto claim = this->runner->ResourceClaim();
       // This observation is after slots and disk recovery allocated. Pinned
@@ -856,6 +860,7 @@ struct ComponentTextCache::Impl {
       // Promised but unwritten session state the cache may borrow; its
       // pages go back to the sessions on demand. Zero without lending.
       borrowable = mem::StateLedger::Process().BorrowableBytes();
+      usable = mem::UsableBorrowForHost(borrowable);
       const auto automatic =
           SaturatingAdd(SaturatingAdd(measured, owned / 2), borrowable);
       const auto host_ceiling =
@@ -917,9 +922,8 @@ struct ComponentTextCache::Impl {
               " slot_pinned_bytes=" + std::to_string(pinned) +
               " staging_capacity_bytes=" + std::to_string(staging) +
               " ledger_ram_bytes=" + std::to_string(charged) +
-              " borrowable_bytes=" + std::to_string(borrowable) +
-              " proposed_grant_bytes=" + std::to_string(granted) +
-              " additional_bytes=" +
+              BorrowFields(borrowable, usable) + " proposed_grant_bytes=" +
+              std::to_string(granted) + " additional_bytes=" +
               std::to_string(SaturatingAdd(
                   granted - std::min(granted, owned_manifest_bytes), staging)));
       // The ceiling is measured after the slots allocated. When they leave
@@ -936,21 +940,16 @@ struct ComponentTextCache::Impl {
             " bytes this cache already holds for its sessions and metadata: "
             "free host memory on the peer, or run both ranks with "
             "--cache-ram-bytes off");
-      if (max_bytes < charged || !granted || (limit < charged && host_bound)) {
-        Logger::Warn("cache",
-                     "schema=component-cache-v1 event=ram_cache_refused "
-                     "sessions=" +
-                         std::to_string(count) + " " +
-                         ext::DescribeHostMemory(ext::SampleHostMemory()));
-        throw std::runtime_error(HostReserveMessage(
-            count, requested, max_bytes > pinned ? max_bytes - pinned : 0));
-      }
+      if (max_bytes < charged || !granted || (limit < charged && host_bound))
+        RefuseRamAdmission(count, requested,
+                           max_bytes > pinned ? max_bytes - pinned : 0, usable);
       if (limit < charged)
         throw std::runtime_error(
             "--cache-ram-bytes " + std::to_string(requested) +
             " is below the " + std::to_string(charged) +
             " bytes the cache already holds for its sessions and metadata");
     }
+    LenderGrantGuard lender_guard;
     if (!ram_enabled) {
       // Only disk captures copy through backing, so without a disk cache no
       // pool exists.
@@ -963,7 +962,7 @@ struct ComponentTextCache::Impl {
           // The staging backing is all the cache's own: no part of it stands
           // for promised session state, and it lends no pages (#1260).
           lender_grant = ram;
-          mem::StateLedger::Process().AddLenderGrant(lender_grant);
+          lender_guard.Add(lender_grant);
           resources->commit_backing(ram);
         } else {
           // No pool exists, so a payload allocation must fail, not crash.
@@ -985,8 +984,9 @@ struct ComponentTextCache::Impl {
       // its own; only those beyond it stand for promised session state. The
       // backing reads it while committing.
       lender_grant = borrowable ? std::min(own_grant, ram) : ram;
-      mem::StateLedger::Process().AddLenderGrant(lender_grant);
+      lender_guard.Add(lender_grant);
       resources->commit_backing(ram);
+      LogDeferredBacking(*resources, ram, borrowable, usable);
       slot_pinned_bytes = pinned;
     } else {
       // Slots allocated under the host ceiling; return to the budget. This
@@ -1039,13 +1039,13 @@ struct ComponentTextCache::Impl {
         const auto* compatibility = Join(durable.Manifest().compatibility);
         if (!compatibility)
           continue;
-        // The store holds no recovered tokens: rebuild each from the
-        // catalog's trie, one checkpoint at a time.
+        // The store holds no recovered tokens: rebuild each from the trie.
         const auto id = durable.Manifest().checkpoint;
         (void)catalog->VisitTokens(id, [&](std::span<const cache::Token> t) {
           (void)index.Insert(*compatibility, catalog->Find(id), t);
         });
       }
+      events.Observe(*catalog, options->directory);
       streaming = std::make_unique<cache::StreamedStore>(
           ledger, *disk, ledger.Limits().staging_bytes, resources->staging,
           resources->stream);
@@ -1329,6 +1329,7 @@ struct ComponentTextCache::Impl {
             " ram_cache=" + (ram_enabled ? "on" : "off") +
             " disk_backing_bytes=" + std::to_string(disk_backing) +
             " borrowable_bytes=" + std::to_string(borrowable) +
+            " usable_borrow_bytes=" + std::to_string(usable.bytes) +
             " own_grant_bytes=" + std::to_string(lender_grant));
     // Sessions that need pages back while the host is at its floor evict
     // checkpoints here, as capture pressure does: the state pool's thread
@@ -1348,6 +1349,7 @@ struct ComponentTextCache::Impl {
           ++state_sheds;
         return reclaimed;
       });
+    lender_guard.Disarm();
   }
   ~Impl() {
     {
@@ -2441,8 +2443,8 @@ ComponentTextCache::DiskClockTesting::~DiskClockTesting() {
   disk_clock_testing = previous_;
 }
 ComponentTextCache::WriteWaitTesting::WriteWaitTesting(
-    std::chrono::milliseconds cap)
-    : other_cap(cap), previous_(write_wait_testing) {
+    std::chrono::milliseconds cap, std::optional<std::chrono::milliseconds> own)
+    : other_cap(cap), own_cap(own), previous_(write_wait_testing) {
   write_wait_testing = this;
 }
 ComponentTextCache::WriteWaitTesting::~WriteWaitTesting() {
@@ -3141,6 +3143,12 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
   }
 }
 
+std::optional<cache::PersistenceQueueStats>
+ComponentTextCache::PersistenceStats() const {
+  if (!impl_->queue)
+    return std::nullopt;
+  return impl_->queue->Stats();
+}
 std::optional<TextPendingPublication> ComponentTextCache::PendingPublication(
     std::span<const ContinuationToken> prompt, const TextPromptContext* context,
     std::uint64_t checkpoint_id) const {
