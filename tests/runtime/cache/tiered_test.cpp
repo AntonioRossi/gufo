@@ -1,7 +1,6 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
-#include <fstream>
 #include <future>
 #include <map>
 #include <new>
@@ -14,6 +13,7 @@
 #include <tuple>
 
 #include "src/runtime/cache/retention.hpp"
+#include "tests/runtime/cache/corrupt_file.hpp"
 #include "tests/runtime/cache/tiered_fixture.hpp"
 
 namespace {
@@ -43,19 +43,6 @@ using namespace gufo::cache;
 using namespace gufo::cache::testing;
 namespace fs = std::filesystem;
 namespace {
-// Overwrites the first byte of a payload file in place. The store skips the
-// checksum of a file it verified while its inode, size, mtime and ctime are
-// unchanged, and Linux stamps those times from a coarse clock, so a write in
-// the same tick as the file's last change can leave them all equal. Moving
-// mtime forward makes the store check the file again.
-void Corrupt(const fs::path& path) {
-  {
-    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-    file.put('\xff');
-  }
-  fs::last_write_time(path,
-                      fs::last_write_time(path) + std::chrono::seconds(1));
-}
 void DeeperDiskAndRAMEviction() {
   TieredFixture f;
   f.Append(3, 0);
@@ -727,6 +714,29 @@ void CatalogObserverSeesTrackedCheckpoints() {
   catalog.SetObserver(nullptr);
   (void)publish(4);
   assert(recorder.tracked.size() == 2);
+  // Installing an observer replays the shortest checkpoints first, so a
+  // child stored before its parent still follows it.
+  assert(f.adapter.Invalidate(*f.slot));
+  const auto store = [&](std::size_t count) {
+    auto history = ExecutionHistory::Cold(f.ledger, f.adapter.Components(),
+                                          f.adapter.CompatibilityIdentity());
+    std::vector<Token> tokens(count);
+    std::iota(tokens.begin(), tokens.end(), 900);
+    const auto checkpoint = CaptureCold(f, history, tokens);
+    (void)f.Publish(*checkpoint, false);
+    catalog.Track(checkpoint->Id());
+    return checkpoint->Id();
+  };
+  const auto deep = store(12), shallow = store(4);
+  assert(deep.value < shallow.value);
+  recorder.tracked.clear();
+  catalog.SetObserver(&recorder);
+  assert(recorder.tracked.size() == 3);
+  assert(recorder.tracked.front().first == shallow.value);
+  assert(std::ranges::is_sorted(recorder.tracked, {}, [](const auto& entry) {
+    return entry.second.size();
+  }));
+  catalog.SetObserver(nullptr);
 }
 void DiskReuseExpiresAfterAByteTurnoverAndSurvivesRestart() {
   for (const std::uint64_t turnover : {1U, 1U << 20}) {

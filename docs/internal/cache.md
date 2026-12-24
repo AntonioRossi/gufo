@@ -996,7 +996,9 @@ it prefers that copy within its pressure tier. Publication quarantine or
 retirement immediately removes that preference. A RAM-only victim can be
 queued for demotion from its retained payload, bypassing prompt spacing. Only
 one demotion can pin payload after logical removal; while it is occupied,
-further victims are dropped. Demotion remains optional and never waits for disk.
+further victims are dropped, logged as `persistence_skipped
+reason=demotion_pending` and counted in `dropped_demotions` (#2340). Demotion
+remains optional and never waits for disk.
 Grid checkpoints remain RAM-only. A victim whose tokens already have a disk
 checkpoint of the same input identity and purpose is not demoted. An example
 is the RAM copy a disk restore captures again. Writing it again would pin its
@@ -1004,6 +1006,18 @@ backing until the write ends, so the eviction would free nothing for the
 capture that caused it. A disk copy of another purpose does not count: disk
 eviction takes superseded generated copies first and keeps learned ones as
 forks.
+
+Several pending demotions were measured and rejected (#2340, December 2026).
+Each keeps its memory until its write ends, so the capture that needs memory
+evicts further checkpoints instead. Inkling-2-Mini stores about 0.3 GB per
+3,000-token checkpoint, and one capture often evicts several nearly equal
+ones. Six or twelve rotating conversations over a 1-6 GiB budget dropped 22-43
+checkpoints with one pending demotion. Up to four, within a quarter of the
+budget, dropped 22-40, and what reached disk still differed between equal runs.
+The share of prompt tokens prefilled after a restart fell by 1-5 points at
+3-6 GiB and did not fall at 1-2 GiB, where one of two 2 GiB runs also prefilled
+6% more before the restart. An eighth of the budget changed nothing beyond the
+spread between equal runs.
 
 Disk eviction removes superseded history before another conversation's last
 frontier. A generated frontier supersedes covered entries only after three
@@ -1166,14 +1180,14 @@ recency. Decoded images are cached as usual. `null` keeps the default, `true`.
 | `schema=component-cache-v1 event=disk_warm` | A request admitted while another prompt prefilled, or while others ran, found its checkpoint only on disk; a worker read its `bytes` into the page cache in `ms`. `skipped=floor` when free pages would drop below the host floor; `skipped=beside` when nothing else waited and the restore copies beside the running requests instead |
 | `event=disk_warm_wait` | The request waited `wait_ms` for that read (`read=1`) or for the scheduler to go idle (`read=0`) before restoring |
 | `schema=component-cache-v1 event=persistence_refused reason=min_step` | Debug level: a captured checkpoint is too close to an existing publication, as intended by the disk step; includes `checkpoint_id` and `tokens` |
-| `schema=component-cache-v1 event=persistence_skipped` | A checkpoint was not queued for writing to disk. `source`: `capture` (a disk capture), `checkpoint` (a RAM checkpoint written through) or `demotion` (a RAM checkpoint demoted under pressure, which is then dropped). `reason`: `disk_step` (captures only: another checkpoint landed within its disk step first), `pending_full` (every pending-write slot is taken) or `queue_refused` (the persistence queue declined it: stopped, a duplicate of a queued write, or no room); with `tokens` |
+| `schema=component-cache-v1 event=persistence_skipped` | A checkpoint was not queued for writing to disk. `source`: `capture` (a disk capture), `checkpoint` (a RAM checkpoint written through) or `demotion` (a RAM checkpoint demoted under pressure, which is then dropped; adds `checkpoint_id`, except after `pending_full` and `queue_refused`). `reason`: `demotion_pending` (demotions only: another demotion, `pending_checkpoint_id`, still holds its memory for its write), `allocation` or `error` (demotions only: the write's job could not be created), `disk_step` (captures only: another checkpoint landed within its disk step first), `pending_full` (every pending-write slot is taken) or `queue_refused` (the persistence queue declined it: stopped, a duplicate of a queued write, or no room); with `tokens` |
 | `schema=component-cache-v1 event=disk_write_awaited` | A cold acquire waited for disk writes that read its slot in place: the deepest-saving write's `tokens`, whether it is a prefix of the prompt (`own`), `writes` (in-place component writes, one per append-row component of each checkpoint), `checkpoints` (the checkpoints awaited), `limit_ms`, `waited_ms` and `outcome`: `published` (at least one awaited checkpoint is on disk), `failed` (none is; also a write that published and was evicted at once), `timeout` (none published within the limit), `cancelled`, `backoff` (skipped after a timeout) or `error` (the wait could not run; a warning with `error`) |
 | `schema=component-cache-v1 event=persistence_incomplete` | A queued disk write did not complete: it was superseded, its sources were retired, the write failed, or the queue stopped at shutdown. Reports `checkpoint_id` and `tokens` (0 when the cache no longer tracks the job), plus `reason=retired` when a cold acquire or a state reclaim discarded it before it started because it read the slot's retired rows in place |
 | `schema=component-cache-v1 event=persistence_refused reason=allocation` | The disk write's job metadata could not be allocated, for example because metadata filled the byte budget; the reply completes without that checkpoint |
 | `schema=component-cache-v1 event=live_frontier_refused reason=allocation` | The live frontier's index record could not be allocated even after reclaiming; the reply completes and the next turn restores from a retained checkpoint, if any, or prefills |
 | `schema=component-cache-v1 event=ram_budget_below_context` | Warning at startup: an explicit `--cache-ram-bytes` cannot hold a checkpoint of the whole context, so deeper checkpoints are captured for disk only (see [Component-cache budgets](#component-cache-budgets)). Reports `budget_bytes`, `covered_tokens` (the deepest checkpoint the budget holds), `context_tokens`, `bytes_per_token` (append rows) and `needed_bytes` for the whole context, private states and windows included. `covered_tokens` is an upper bound: it ignores metadata the ledger already charges and assumes one conversation |
 | `schema=component-cache-v1 event=retention` | A RAM checkpoint record changed. `action`: 0 admitted, 1 refused, 2 removed, 3 touched; `reason`: 0 captured, 1 byte capacity, 2 record capacity, 3 exact replacement, 4 edited tail, 5 capture failure, 6 cancelled, 7 invalid, 8 explicit, 9 shutdown (`src/runtime/cache/retention.hpp`); with `tokens`, `purpose`, `rank`, `unique_bytes_freed` and `ledger_bytes` |
-| `schema=component-cache-v1 event=capture_refused` | A checkpoint capture found no room. `reason` says where it was meant to go: `byte_capacity` (its new payload fit the RAM budget, but RAM had no room after eviction), `over_budget` (its new payload is larger than the RAM budget, so disk only) or `ram_off` (`--cache-ram-bytes off`, disk only). Then `tokens`, `bytes` (the capture's payload), `budget_bytes` (the RAM budget), `site`, `requested_bytes` (what that site asked for) and `ledger_ram_bytes` (RAM the cache had charged); where the provider commits its backing as captures need it (HIP), also `backing_committed_bytes` (backing committed so far), `backing_surrendered_bytes` (the part of it given back to the host under memory pressure, `event=host_pressure_release`, which holds no payload until it is committed again), `backing_capacity_bytes` (the payload capacity the backing can grow to: about 90% of the budget, the rest is kept for index and metadata) and `backing_limited` (the reserve that stops it growing now: `host_reserve`, `own_share`, `device_heap_reserve`, or `none`). `byte_capacity` with `ledger_ram_bytes` far below `budget_bytes` and a `backing_limited` reserve means the host, not the budget, ran out: the budget is measured once at startup, while the backing grows only while the host keeps its reserve (`event=backing_limited`). With `backing_limited=none` and `backing_committed_bytes` at `backing_capacity_bytes`, the cache is full. `site` is where it stopped: `ram` (no disk fallback: no disk cache, or a grid kept in RAM only), `disk_step` (the disk fallback already holds a checkpoint within its step, so only RAM was refused), `not_persisted` (no disk cache, with `over_budget` or `ram_off` only; the request is not persisted; the runner cannot lend rows to a disk write; or a grid is not the request's disk grid), `metadata` (the disk capture's metadata admission), `pending_full` (the metadata or staging admission found no room while every pending-write slot was taken, so it evicted nothing; defensive, see above), `staging` (staging private states and tails, after eviction and, with the RAM cache off, after waiting) or `other` (any other resource refusal) |
+| `schema=component-cache-v1 event=capture_refused` | A checkpoint capture found no room. `reason` says where it was meant to go: `byte_capacity` (its new payload fit the RAM budget, but RAM had no room after eviction), `over_budget` (its new payload is larger than the RAM budget, so disk only) or `ram_off` (`--cache-ram-bytes off`, disk only). Then `tokens`, `bytes` (the capture's payload), `budget_bytes` (the RAM budget), `site`, `requested_bytes` (what that site asked for) and `ledger_ram_bytes` (RAM the cache had charged); where the provider commits its backing as captures need it (HIP), also `backing_committed_bytes` (backing committed so far), `backing_surrendered_bytes` (the part of it given back to the host under memory pressure, `event=host_pressure_release`, which holds no payload until it is committed again), `backing_lent_bytes` (the part of it sessions borrowed and still map, which holds no payload until they return it), `backing_capacity_bytes` (the payload capacity the backing can grow to: about 90% of the budget, the rest is kept for index and metadata) and `backing_limited` (the reserve that stops it growing now: `host_reserve`, `own_share`, `device_heap_reserve`, or `none`). `byte_capacity` with `ledger_ram_bytes` far below `budget_bytes` and a `backing_limited` reserve means the host, not the budget, ran out: the budget is measured once at startup, while the backing grows only while the host keeps its reserve (`event=backing_limited`). With `backing_limited=none` and `backing_committed_bytes` at `backing_capacity_bytes`, the cache is full, or `backing_lent_bytes` of it is with sessions. `site` is where it stopped: `ram` (no disk fallback: no disk cache, or a grid kept in RAM only), `disk_step` (the disk fallback already holds a checkpoint within its step, so only RAM was refused), `not_persisted` (no disk cache, with `over_budget` or `ram_off` only; the request is not persisted; the runner cannot lend rows to a disk write; or a grid is not the request's disk grid), `metadata` (the disk capture's metadata admission), `pending_full` (the metadata or staging admission found no room while every pending-write slot was taken, so it evicted nothing; defensive, see above), `staging` (staging private states and tails, after eviction and, with the RAM cache off, after waiting) or `other` (any other resource refusal) |
 | `event=frontier_capture_refused` | The exact frontier after a reply was not captured. `reason=headroom`: the capture would have left no foreground headroom; otherwise the `reason` and `site` of its `capture_refused`, or the error |
 | `schema=component-cache-v1 event=snapshot_skipped` | A request did not keep a checkpoint at `tokens`. `reason`: 0 byte capacity, 1 capture failure (including a refused capture), 2 reservation mismatch; `bytes` is the capture's payload |
 
@@ -1197,7 +1211,13 @@ when one does but no restorable boundary covers it;
 `cache_common_prefix_tokens` is then the longest agreement and
 `cache_checkpoint_tokens` the deepest compatible boundary.
 
-`usage.gufo.component_cache` adds `remapped_bytes` (restored bytes that took
+`usage.gufo.component_cache.global_persistence.dropped_demotions` counts the
+checkpoints evicted from RAM since startup that were lost instead of written to
+disk: those `persistence_skipped source=demotion` logs, and demotions whose
+queued write did not complete (`persistence_incomplete`). The queue's own
+`skipped_jobs`, `coalesced_jobs`, `superseded_jobs` and `failed_jobs` can count
+the same demotion. Generated checkpoints that no request used are dropped by
+design and not counted. `usage.gufo.component_cache` adds `remapped_bytes` (restored bytes that took
 no copy) and `shared_payload_bytes` (captured bytes that share their session's
 pages, part of `borrowed_capacity_bytes`).
 
@@ -1244,15 +1264,45 @@ no source exists, and each cache pays one null pointer in `Events`.
   random per process without a disk cache.
 - **Parents.** At first store, one pass over the tokens takes the prefix
   digest at every depth another content of the partition ends; the deepest
-  match whose input identity is empty or equal becomes the parent. Removing
-  a content from every tier hands its children its own parent.
+  match with the child's input identity at that depth becomes the parent, so
+  an image after the parent's boundary does not matter and a different one
+  before it does. A capture tells the reporter those identities
+  (`Events::Describe`, the latest 64 captures with inputs), because
+  checkpoints and manifests keep only the identity at their own boundary.
+  A disk record replayed at startup has no others: its parent then needs the
+  same identity or none, so it may be a shallower ancestor. Removing
+  a content from every tier hands its children its own parent. The log keeps
+  the last 256 to 512 contents that left as links between the others, so a
+  content that returns (an exact replacement, a demotion written to disk
+  after the RAM record went) takes its children back; its
+  `CheckpointStored` lists them as `child_ids`, one event for the whole
+  change. An exact replacement under another purpose has another id and
+  takes the children over the same way, once the old one has left every tier.
+  A prefix first stored after its
+  extensions is not linked to them: the log keeps no tokens, and finding
+  them would mean hashing every longer content again. `SetObserver` replays
+  the disk tier by increasing token count, so parents precede children.
 - **Cost.** Producers run under the cache's serialization. They hash the
   checkpoint's tokens once (SHA-256: 0.18 ms for a 100K-token store with 32
   candidate parents on Strix Halo), then take the log's mutex to append; the
-  parent search is O(contents of the partition), and the last-tier removal
-  of a content rewires children in O(contents).
+  parent search is O(contents of the partition). Storing a content that
+  returns reads every content once to find its children, and one removal in
+  256 reads every content once to forget the oldest that left (with 4096
+  contents, 0.05 ms for the first and 0.15 ms for the second).
   Subscribers copy at most 256 events per lock and encode them on their own
-  thread. The ring holds 4096 events; four subscribers at most.
+  thread. The ring holds 4096 events, each with 16 bytes per id in
+  `child_ids`: a checkpoint with 256 children that keeps being replaced fills
+  it with 8 MB of ids, one with 4096 children with 134 MB. `min(4, max_connections - 1)`
+  subscribers at most.
+- **Stalled subscribers.** The transport fails any response whose client
+  accepts no bytes for 120 s once the socket buffers are full
+  (`TrackedStream` in `src/protocol/http_server`,
+  `HttpServerOptions::write_stall_timeout`); the stream's next write then
+  returns false and frees its slot. The deadline is the same for every
+  response and restarts on any progress. It starts only when the buffers are
+  full: megabytes on Linux loopback, thousands of events. While the cache is
+  quiet, only heartbeats fill them, so a client that stopped reading keeps
+  its slot for much longer.
 - **Listing.** A fold of every event up to `sequence`, plus `last_used_at`
   stamps (RAM: wall clock at admission or touch, kept in the log, not in
   the retention record; disk: the catalog's persisted stamp).

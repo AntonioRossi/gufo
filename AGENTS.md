@@ -30,11 +30,13 @@ compile options and widely included headers. Compile HIP through
 `cmake/hip_ccache_device.py`. After changing compile options, toolchain or cache
 setup, compare the job log's `ccache --show-stats` (hits and "Uncacheable
 calls") with `main`'s before merging; see
-[docs/internal/ci.md](docs/internal/ci.md).
+[docs/internal/ci.md](docs/internal/ci.md) and
+[.agents/skills/audit-ci-and-size/SKILL.md](.agents/skills/audit-ci-and-size/SKILL.md).
 Measure performance with `result/bin/gufo` or `build/release/gufo`. Preserve
 compiler/dependency versions when comparing results.
 
-For NPU designs, keep repeated runtime work in IRON `range_` loops; Python
+For NPU designs, apply [.agents/skills/optimize-npu/SKILL.md](.agents/skills/optimize-npu/SKILL.md).
+Keep repeated runtime work in IRON `range_` loops; Python
 `range` expands the IR and can make verification and generated C++ compilation
 expensive. Time a cold affected-design build as well as cache reuse. Preserve
 verification and compiler optimization; check phase layouts and emitted
@@ -55,6 +57,8 @@ possible. Reuse expensive setup and compiler caches when valid, use the smallest
 deterministic fixtures that preserve the assertions, and avoid redundant builds,
 fixed sleeps and repeated whole-tree work. Measure added wall time; keep expensive
 stress/model qualification explicitly selectable without weakening correctness.
+When investigating intermittent test failures, races, hangs or non-determinism,
+apply [.agents/skills/debug-flake/SKILL.md](.agents/skills/debug-flake/SKILL.md).
 
 Run the smallest check covering the change. `gpu-test` is RelWithDebInfo with
 assertions enabled. Build only the affected target during iteration:
@@ -62,7 +66,7 @@ assertions enabled. Build only the affected target during iteration:
 ```sh
 nix develop -c cmake --preset gpu-test
 nix develop -c cmake --build --preset gpu-test --target <test-target>
-nix develop -c ctest --preset gpu-full -R '^<test-name>$' --output-on-failure
+nix develop -c ctest --preset gpu-full -R '^<test-name>(\.|$)' --output-on-failure
 ```
 
 The same CMake/CTest commands work outside Nix. `ctest --preset cpu-ci` runs
@@ -98,16 +102,19 @@ tests in `tests/functional/`, outside hosted model CI; avoid full sweeps.
 
 ## Profiling and kernels
 
-Apply [.agents/skills/optimize-kernel/SKILL.md](.agents/skills/optimize-kernel/SKILL.md).
+Apply [.agents/skills/roofline/SKILL.md](.agents/skills/roofline/SKILL.md) and
+[.agents/skills/optimize-kernel/SKILL.md](.agents/skills/optimize-kernel/SKILL.md).
 Use `tools/bench/build.sh` for standalone HIP experiments,
 `tools/bench/gfx1151_peak.hip` for measured hardware ceilings,
-`tools/prof/prof.py` for pipeline/wall-time profiles, and
-`tools/prof/isa_mix.py` for instruction analysis. Production paths must retain
+`tools/prof/prof.py` for pipeline/wall-time profiles,
+`tools/prof/isa_mix.py` for instruction analysis, and
+`tools/ci/check-kernel-resources.py --compare` for scratch-spill and VGPR checks. Production paths must retain
 quality; successful optimizations become the default, without extra switches.
 
 ## Development
 
-- Keep model code, tests, tools and numerical contracts with their model.
+- Keep model code, tests, tools and numerical contracts with their model. When
+  adding a new model or variant, apply [.agents/skills/add-model/SKILL.md](.agents/skills/add-model/SKILL.md).
 - Follow [src/AGENTS.md](src/AGENTS.md) for where code goes and the layout rules CI enforces.
 - Follow [src/platform/ffi/rust_bundle/AGENTS.md](src/platform/ffi/rust_bundle/AGENTS.md) for Rust components.
 - Follow [docs/AGENTS.md](docs/AGENTS.md) when writing or changing documentation.

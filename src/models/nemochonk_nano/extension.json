@@ -154,6 +154,13 @@
       ],
       "role": "test"
     },
+    "nemochonk_nano_rollback_check": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
     "nemochonk_nano_spec_check": {
       "requires": [
         "hip",
@@ -196,7 +203,35 @@
       ],
       "role": "test"
     },
+    "nemochonk_nano_activations_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_nano_indexer_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_nano_recurrence_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
     "nemochonk_nano_stream_kernels_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_nano_coupled_test": {
       "requires": [
         "hip",
         "testing"
